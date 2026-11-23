@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 /// gets a sequence of its own, and a `.words` transcript (`START_MS END_MS WORD` lines,
 /// Splicy's format) becomes that clip's transcript, which the Text panel's
 /// Transcript tab edits: select words, then extract (ripple delete) or lift. `--clean-up` removes
-/// restarts and filler words. `--export=` options
+/// restarts and filler words; `--fix-word=FIND:REPLACE` corrects a word or phrase in the
+/// transcript, keeping word times. `--export=` options
 /// ([`exports`]) then export the sequence before the window opens.
 fn session() -> Session {
     let mut session = Session::default();
@@ -58,6 +59,16 @@ fn session() -> Session {
                 Err(e) => say(&format!("[splicy.studio.transcript.failed] {e}")),
             },
             Err(e) => say(&format!("[splicy.studio.transcript.failed] {words}: {e}")),
+        }
+    }
+    for fix in args.iter().filter_map(|a| a.strip_prefix("--fix-word=")) {
+        let Some((find, replace)) = fix.split_once(':') else {
+            say(&format!("[splicy.studio.fixword.failed] {fix}: use --fix-word=FIND:REPLACE"));
+            continue;
+        };
+        match session.execute("transcript.fixWord", json!({ "find": find, "replace": replace })) {
+            Ok(r) => say(&format!("[splicy.studio.fixword] fixed={}", r["fixed"])),
+            Err(e) => say(&format!("[splicy.studio.fixword.failed] {e}")),
         }
     }
     if args.iter().any(|a| a == "--clean-up") {

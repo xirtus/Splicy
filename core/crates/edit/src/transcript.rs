@@ -23,7 +23,9 @@ use filmcraft_time::{FrameRate, TICKS_PER_SECOND, Tick, TimeRange};
 
 use crate::EditCtx;
 
+mod fix;
 mod restarts;
+pub use fix::{WordFixPlace, fix_words};
 pub use restarts::{RESTART_WITHIN_SECONDS, RESTART_WITHIN_WORDS, Restart, find_restarts, restart_key, restart_ranges};
 
 /// A word of the sequence transcript.

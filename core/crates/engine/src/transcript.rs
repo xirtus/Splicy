@@ -377,6 +377,40 @@ fn rename_speaker(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"renamed": n}))
 }
 
+/// Correct a word or phrase across the project's transcripts (or one item's), keeping word times
+/// (after Scarlet): "it's Splicy, not Splicey" is fixed once and every caption, search and clean-up
+/// pass reads the fixed words.
+fn fix_word(s: &mut Session, p: &Value) -> Result<Value> {
+    let find = str_p(p, "find").map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| bad("transcript.fixWord", "`find` is required"))?.to_string();
+    let replace = str_p(p, "replace").map(str::trim).filter(|r| !r.is_empty()).ok_or_else(|| bad("transcript.fixWord", "`replace` is required"))?.to_string();
+    let item = match u64_p(p, "item") {
+        Some(i) => Some(media_item(s, ItemId(i)).ok_or_else(|| bad("transcript.fixWord", "no such media item"))?),
+        None => None,
+    };
+    let mut next = s.project.transcripts.clone();
+    let mut items = Vec::new();
+    let mut total = 0;
+    for (i, t) in next.iter_mut() {
+        if item.is_some_and(|x| x != *i) {
+            continue;
+        }
+        let (fixed, places) = tx::fix_words(t, &find, &replace);
+        if places.is_empty() {
+            continue;
+        }
+        total += places.len();
+        items.push(json!({"item": i.0, "count": places.len(), "places": places.iter().map(|w| json!({"index": w.index, "start": w.start.0, "end": w.end.0, "before": w.before, "after": w.after})).collect::<Vec<_>>()}));
+        *t = Arc::new(fixed);
+    }
+    if total > 0 {
+        s.edit("Fix Word in Transcript", move |pr, _| {
+            pr.transcripts = next;
+            Ok(())
+        })?;
+    }
+    Ok(json!({"fixed": total, "items": items}))
+}
+
 fn remove_ranges(s: &mut Session, label: &str, ranges: Vec<TimeRange>) -> Result<Value> {
     let n = ranges.len();
     if n == 0 {
@@ -521,6 +555,15 @@ pub fn commands() -> Vec<CommandSpec> {
             r#"{"speaker":"Speaker 1"|index,"name":str,"item":id?}"#,
             has_transcripts,
             rename_speaker,
+            true,
+        ),
+        spec(
+            "transcript.fixWord",
+            "Fix Word in Transcript…",
+            &[],
+            r#"{"find":str,"replace":str,"item":id?}"#,
+            has_transcripts,
+            fix_word,
             true,
         ),
         spec(

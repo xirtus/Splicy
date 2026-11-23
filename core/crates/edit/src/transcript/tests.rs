@@ -363,3 +363,40 @@ fn a_long_repeated_prefix_does_not_make_search_quadratic() {
     // (a quadratic search would need ~10^8 comparisons here; the result is the check, not a clock)
     assert!(search(&words, &query).is_empty());
 }
+
+fn words(list: &[(&str, f64, f64)]) -> Transcript {
+    let words = list.iter().map(|(t, a, b)| filmcraft_project::transcript::Word { text: t.to_string(), start: s(*a), end: s(*b), speaker: Some(0), confidence: 0.5 }).collect();
+    Transcript { words, speakers: vec![filmcraft_project::transcript::Speaker { name: "Ana".into() }], ..Default::default() }
+}
+
+#[test]
+fn a_word_fix_keeps_times_case_and_punctuation() {
+    let t = words(&[("Splicey's", 0.0, 0.5), ("great.", 0.5, 1.0), ("I", 1.0, 1.1), ("love", 1.1, 1.4), ("splicey!", 1.4, 2.0)]);
+    let (fixed, places) = fix_words(&t, "splicey", "splicy");
+    let text: Vec<&str> = fixed.words.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(text, ["Splicy's", "great.", "I", "love", "splicy!"]);
+    assert_eq!(places.len(), 2);
+    assert_eq!((places[1].index, places[1].before.as_str(), places[1].after.as_str()), (4, "splicey!", "splicy!"));
+    assert_eq!(fixed.words[4].start, s(1.4));
+    assert_eq!(fixed.words[4].end, s(2.0));
+    // Already reading the fix: nothing changes.
+    assert!(fix_words(&fixed, "splicy", "Splicy").1.iter().all(|p| p.index == 4));
+}
+
+#[test]
+fn a_word_fix_with_more_words_shares_the_stretch_by_length() {
+    let t = words(&[("Use", 0.0, 0.4), ("ffmpeg,", 0.4, 1.0), ("then", 1.0, 1.3)]);
+    let (fixed, places) = fix_words(&t, "ffmpeg", "eff eff mpeg");
+    let text: Vec<&str> = fixed.words.iter().map(|w| w.text.as_str()).collect();
+    assert_eq!(text, ["Use", "eff", "eff", "mpeg,", "then"]);
+    assert_eq!(places.len(), 1);
+    assert_eq!(fixed.words[1].start, s(0.4));
+    assert_eq!(fixed.words[3].end, s(1.0));
+    assert!(fixed.words[1].end <= fixed.words[2].start && fixed.words[2].end <= fixed.words[3].start);
+    fixed.check().unwrap();
+    // A phrase back to one word.
+    let (back, places) = fix_words(&fixed, "eff eff mpeg", "FFmpeg");
+    assert_eq!(places.len(), 1);
+    assert_eq!(back.words[1].text, "FFmpeg,");
+    assert_eq!((back.words[1].start, back.words[1].end), (s(0.4), s(1.0)));
+}
