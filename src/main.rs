@@ -13,6 +13,28 @@ use filmcraft_engine::Session;
 use filmcraft_ui_egui::FilmcraftApp;
 use serde_json::{Value, json};
 
+/// SexOS's mark (the lips), drawn from the same outline as everywhere else in the system.
+#[allow(dead_code, unused_imports)]
+#[path = "../../../crates/sex-pdx/src/brand.rs"]
+mod lips;
+
+/// The lips as the header's mark: 96 pixels wide, sculpted crimson, alpha from coverage.
+fn mark() -> egui::ColorImage {
+    let w = 96u32;
+    let h = lips::height_for(w);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    let mut row = [0u8; 96];
+    for y in 0..h {
+        lips::coverage_row(w, y, &mut row);
+        for x in 0..w {
+            let c = lips::color_at_sculpted(lips::Tone::Crimson, x, y, w, h, 0);
+            let i = ((y * w + x) * 4) as usize;
+            rgba[i..i + 4].copy_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8, row[x as usize]]);
+        }
+    }
+    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
+}
+
 /// The editing session. With `--demo` it holds the demo project. Otherwise each
 /// media file named (`run splicy-studio @talk.webm @talk.words`) is imported, the first
 /// gets a sequence of its own, and a `.words` transcript (`START_MS END_MS WORD` lines,
@@ -156,6 +178,7 @@ fn pass(app: &mut FilmcraftApp, frame: &mut eframe::Frame, ctx: &egui::Context, 
 
 #[cfg(target_os = "hermit")]
 fn main() {
+    filmcraft_ui_egui::brand::set_mark(mark());
     let mut app = FilmcraftApp::new(session());
     let mut frame = eframe::Frame::new();
     say("[splicy.studio.ready]");
@@ -168,6 +191,7 @@ fn main() {
     let out = args.first().cloned().unwrap_or_else(|| "splicy-studio.png".into());
     let width: usize = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(1280);
     let height: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(800);
+    filmcraft_ui_egui::brand::set_mark(mark());
     let mut app = FilmcraftApp::new(session());
     let mut frame = eframe::Frame::new();
     let ctx = egui::Context::default();

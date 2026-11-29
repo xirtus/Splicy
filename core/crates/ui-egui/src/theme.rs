@@ -151,7 +151,8 @@ pub struct Tokens {
 
 impl Tokens {
     pub fn for_kind(kind: ThemeKind) -> Self {
-        // Measured from Premiere 26 "Darkest" (plan/premiere/02-ui-ux.md §1).
+        // Measured from Premiere 26 "Darkest" (plan/premiere/02-ui-ux.md §1), with SexOS pink
+        // (#d6336c, sex-theme's default accent) where it had its blue highlight.
         let dark = Tokens {
             kind,
             app_bg: Color32::from_rgb(0, 0, 0),
@@ -160,9 +161,9 @@ impl Tokens {
             tab_bg: Color32::from_rgb(0x1d, 0x1d, 0x1d),
             tab_text: Color32::from_rgb(0xb0, 0xb0, 0xb0),
             tab_text_active: Color32::from_rgb(0xd1, 0xd1, 0xd1),
-            focus: Color32::from_rgb(0x57, 0x94, 0xec),
-            accent: Color32::from_rgb(0x2f, 0x6b, 0xdf),
-            accent_hover: Color32::from_rgb(0x3f, 0x7c, 0xe8),
+            focus: Color32::from_rgb(0xe3, 0x44, 0x7b),
+            accent: Color32::from_rgb(0xd6, 0x33, 0x6c),
+            accent_hover: Color32::from_rgb(0xe6, 0x43, 0x7c),
             text: Color32::from_rgb(0xd1, 0xd1, 0xd1),
             text_dim: Color32::from_rgb(0xb0, 0xb0, 0xb0),
             text_faint: Color32::from_rgb(0x6e, 0x6e, 0x6e),
@@ -175,7 +176,7 @@ impl Tokens {
             separator: Color32::from_rgb(0x30, 0x30, 0x30),
             row_alt: Color32::from_rgb(0x21, 0x21, 0x21),
             row_selected: Color32::from_rgb(0x33, 0x33, 0x33),
-            hot_text: Color32::from_rgb(0x40, 0x96, 0xf3),
+            hot_text: Color32::from_rgb(0xe9, 0x3b, 0x78),
             pill_active_bg: Color32::from_rgb(0x3a, 0x3a, 0x3a),
             clip_bar_bg: Color32::from_rgb(58, 58, 70),
             control_surface: Color32::from_rgb(0x24, 0x24, 0x24),
@@ -226,15 +227,15 @@ impl Tokens {
             tl_ruler_bg: Color32::from_rgb(0x1d, 0x1d, 0x1d),
             tl_ruler_tick: Color32::from_rgb(0x8d, 0x8d, 0x8d),
             tl_ruler_text: Color32::from_rgb(0xb0, 0xb0, 0xb0),
-            playhead: Color32::from_rgb(0x58, 0x95, 0xec),
-            track_target: Color32::from_rgb(0x26, 0x5b, 0xc1),
+            playhead: Color32::from_rgb(0xe3, 0x44, 0x7b),
+            track_target: Color32::from_rgb(0xb9, 0x2c, 0x5d),
             in_out_shade: Color32::from_rgb(0x3f, 0x3f, 0x3f),
             clip_selected_border: Color32::from_rgb(0xeb, 0xeb, 0xeb),
             render_red: Color32::from_rgb(0xe3, 0x48, 0x50),
             render_yellow: Color32::from_rgb(0xf0, 0xf0, 0x4f),
             render_green: Color32::from_rgb(0x2d, 0x9d, 0x78),
             monitor_bg: Color32::from_rgb(0x1d, 0x1d, 0x1d),
-            timecode: Color32::from_rgb(0x40, 0x96, 0xf3),
+            timecode: Color32::from_rgb(0xe9, 0x3b, 0x78),
             danger: Color32::from_rgb(0xdc, 0x51, 0x3d),
             radius: 0.0,
             radius_sm: 4.0,
@@ -276,7 +277,7 @@ impl Tokens {
                 field_border: Color32::from_rgb(170, 170, 170),
                 separator: Color32::from_rgb(200, 200, 200),
                 row_alt: Color32::from_rgb(224, 224, 224),
-                row_selected: Color32::from_rgb(170, 200, 240),
+                row_selected: Color32::from_rgb(244, 196, 212),
                 pill_active_bg: Color32::from_rgb(196, 196, 196),
                 clip_bar_bg: Color32::from_rgb(190, 203, 224),
                 control_surface: Color32::from_rgb(218, 218, 218),
@@ -591,15 +592,15 @@ mod tests {
 
     #[test]
     fn a_highlight_of_ones_own_colours_the_playhead_timecodes_focus_and_targeting() {
-        let pink = Color32::from_rgb(0xe0, 0x45, 0x7b);
-        let t = Tokens::for_kind(ThemeKind::Dark).with_appearance(Some([0xe0, 0x45, 0x7b]), false);
+        let own = Color32::from_rgb(0x2b, 0x8f, 0xd8);
+        let t = Tokens::for_kind(ThemeKind::Dark).with_appearance(Some([0x2b, 0x8f, 0xd8]), false);
         let hue = |c: Color32| egui::ecolor::HsvaGamma::from(c).h;
         for (c, was) in highlight_blues(&t).into_iter().zip(highlight_blues(&Tokens::for_kind(ThemeKind::Dark))) {
             assert_ne!(c, was);
-            assert!((hue(c) - hue(pink)).abs() < 0.01, "{c:?} has the highlight's hue");
+            assert!((hue(c) - hue(own)).abs() < 0.01, "{c:?} has the highlight's hue");
         }
         let v = |c: Color32| egui::ecolor::HsvaGamma::from(c).v;
-        assert!(v(t.playhead) > v(pink) && v(t.timecode) > v(pink) && v(t.track_target) < v(pink), "lighter and darker as the default blues are");
+        assert!(v(t.playhead) > v(own) && v(t.timecode) > v(own) && v(t.track_target) < v(own), "lighter and darker as the default blues are");
     }
 
     /// Chinese media and track names must render even when the interface stays in English.
