@@ -30,6 +30,14 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
     }
     let mut x = rect.min.x + if app.integrated_titlebar { 104.0 } else { 14.0 };
+    // The system's mark and Splicy's name, where other editors put their own.
+    if let Some(mark) = crate::brand::paint_mark(ui, pos2(x, rect.center().y), 17.0) {
+        x = mark.max.x + 8.0;
+        if let Some(word) = crate::brand::paint_wordmark(ui, pos2(x, rect.center().y), 14.0, app.ui.dark) {
+            app.auto.add("header.brand", mark.union(word), "Splicy");
+            x = word.max.x + 14.0;
+        }
+    }
     // Home
     let home = Rect::from_center_size(pos2(x + 10.0, rect.center().y), vec2(26.0, 26.0));
     let hresp = ui.interact(home, egui::Id::unique("hdr-home"), Sense::click()).on_hover_text(tl!("Home"));
