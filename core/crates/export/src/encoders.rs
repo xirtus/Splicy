@@ -1,5 +1,6 @@
 use super::convert::{
-    Matrix, Planes444, covers, rgba_to_yuv420_8, rgba_to_yuv420_10, rgba_to_yuv422_10, rgbf_to_yuv420_8, rgbf_to_yuv420_10, rgbf_to_yuv422_10, to_yuv444_10,
+    Matrix, Planes444, covers, rgba_to_yuv420_8, rgba_to_yuv420_8_serial, rgba_to_yuv420_10, rgba_to_yuv422_10, rgbf_to_yuv420_8, rgbf_to_yuv420_10,
+    rgbf_to_yuv422_10, to_yuv444_10,
 };
 use super::format::{ColorSignal, DEFAULT_CRF, ExportSettings, Format, H264Pass};
 use super::registry::{AudioEncoder, EncodedPacket, EncoderFrame, PrepareAhead, VideoEncoder};
@@ -373,18 +374,24 @@ struct H264Encoder {
     /// 8-bit 4:2:0 planes the render threads converted ahead ([`VideoEncoder::prepare_ahead`]), by
     /// picture index.
     ready: Arc<Mutex<std::collections::HashMap<u64, Yuv420>>>,
+    /// Recycled 8-bit 4:2:0 plane buffers so `prepare_ahead` avoids per-frame 3 MiB allocations.
+    pool: Arc<Mutex<Vec<Yuv420>>>,
 }
 
 type Yuv420 = (Vec<u8>, Vec<u8>, Vec<u8>);
 
+/// Maximum recycled 4:2:0 plane sets kept in `H264Encoder::pool`.
+const MAX_YUV_POOL: usize = 16;
+
 /// The encoder input of `f`: 8-bit limited-range 4:2:0 in the export's colour signal.
-fn h264_input(f: &EncoderFrame, signal: ColorSignal, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) {
+fn h264_input(f: &EncoderFrame, signal: ColorSignal, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>, parallel: bool) {
     match f.hdr {
         Some(rgb) => {
             let (kr, kb) = signal.kr_kb();
             rgbf_to_yuv420_8(rgb, f.width as usize, f.height as usize, Matrix::new(kr, kb), y, u, v)
         }
-        None => rgba_to_yuv420_8(f.rgba, f.width as usize, f.height as usize, y, u, v),
+        None if parallel => rgba_to_yuv420_8(f.rgba, f.width as usize, f.height as usize, y, u, v),
+        None => rgba_to_yuv420_8_serial(f.rgba, f.width as usize, f.height as usize, y, u, v),
     }
 }
 
@@ -450,11 +457,19 @@ impl VideoEncoder for H264Encoder {
         let (w, h) = (f.width as usize, f.height as usize);
         let chroma = w.div_ceil(2) * h.div_ceil(2);
         match ready.filter(|(y, u, v)| y.len() == w * h && u.len() == chroma && v.len() == chroma) {
-            Some((y, u, v)) => (self.y, self.u, self.v) = (y, u, v),
+            Some((y, u, v)) => {
+                let old = (std::mem::replace(&mut self.y, y), std::mem::replace(&mut self.u, u), std::mem::replace(&mut self.v, v));
+                if old.0.capacity() >= w * h {
+                    let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
+                    if pool.len() < MAX_YUV_POOL {
+                        pool.push(old);
+                    }
+                }
+            }
             None => {
                 let (enc, y, u, v, signal) = (&self.enc, &mut self.y, &mut self.u, &mut self.v, self.signal);
                 // on the encoder's own threads: the global pool is busy rendering the next batch
-                timed(Stage::Convert, || enc.install(|| h264_input(f, signal, y, u, v)));
+                timed(Stage::Convert, || enc.install(|| h264_input(f, signal, y, u, v, true)));
             }
         }
         let cw = (f.width as usize).div_ceil(2);
@@ -478,10 +493,10 @@ impl VideoEncoder for H264Encoder {
         if self.deep() {
             return None;
         }
-        let (ready, signal) = (self.ready.clone(), self.signal);
+        let (ready, pool, signal) = (self.ready.clone(), self.pool.clone(), self.signal);
         Some(Arc::new(move |f: &EncoderFrame| {
-            let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
-            timed(Stage::Convert, || h264_input(f, signal, &mut y, &mut u, &mut v));
+            let (mut y, mut u, mut v) = pool.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_default();
+            timed(Stage::Convert, || h264_input(f, signal, &mut y, &mut u, &mut v, false));
             ready.lock().unwrap_or_else(PoisonError::into_inner).insert(f.index, (y, u, v));
         }))
     }
@@ -544,7 +559,8 @@ pub(crate) fn h264_factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &
         craft_video::h264::Encoder::new_with_motion_search_starts(cfg, craft_video::h264::MotionSearchStarts::SeedAndNeighbour)
             .map(|enc| {
                 let (y, u, v, y16, u16, v16) = Default::default();
-                Box::new(H264Encoder { enc, w, h, rate, y, u, v, y16, u16, v16, signal: s.signal, ready: Default::default() }) as Box<dyn VideoEncoder>
+                Box::new(H264Encoder { enc, w, h, rate, y, u, v, y16, u16, v16, signal: s.signal, ready: Default::default(), pool: Default::default() })
+                    as Box<dyn VideoEncoder>
             })
             .map_err(|e| ExportError::Encode(e.to_string())),
     )
