@@ -125,6 +125,136 @@ pub(crate) fn covers(len: usize, w: usize, h: usize, per_px: usize) -> bool {
     w > 0 && h > 0 && w.checked_mul(h).and_then(|n| n.checked_mul(per_px)).is_some_and(|n| len >= n)
 }
 
+/// Precomputed BT.709 8-bit luma/unit tables (`c / 255.0` and `k * (c / 255.0)`), matching the
+/// exact float formula bit for bit without rebuilding 4 KiB of tables on every frame.
+struct Bt709Tables {
+    unit: [f32; 256],
+    kr: [f32; 256],
+    kg: [f32; 256],
+    kb: [f32; 256],
+}
+
+fn bt709_tables() -> &'static Bt709Tables {
+    static TABLES: std::sync::OnceLock<Bt709Tables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let unit: [f32; 256] = std::array::from_fn(|c| c as f32 / 255.0);
+        let kr: [f32; 256] = std::array::from_fn(|c| 0.2126 * unit[c]);
+        let kg: [f32; 256] = std::array::from_fn(|c| 0.7152 * unit[c]);
+        let kb: [f32; 256] = std::array::from_fn(|c| 0.0722 * unit[c]);
+        Bt709Tables { unit, kr, kg, kb }
+    })
+}
+
+/// Convert one pair of luma rows (`yr`: 1 or 2 rows of `w` samples) and their chroma row (`ur`, `vr`)
+/// using L1-resident stack tiles (32 pixels = 16 chroma samples) so the vectorisable math stays in
+/// registers with zero heap allocations.
+fn convert_row_pair_420_8(rgba: &[u8], w: usize, cy: usize, yr: &mut [u8], uv: (&mut [u8], &mut [u8]), t: &Bt709Tables) {
+    const TILE_PX: usize = 32;
+    const TILE_CHROMA: usize = TILE_PX / 2;
+    let cw = w.div_ceil(2);
+    let (ur, vr) = uv;
+    let rows = yr.len() / w;
+    let (y0, mut y1) = if rows == 2 {
+        let (a, b) = yr.split_at_mut(w);
+        (a, Some(b))
+    } else {
+        (yr, None)
+    };
+    let row0_base = cy * 2 * w * 4;
+    let row1_base = (cy * 2 + 1) * w * 4;
+    let src0 = rgba.get(row0_base..row0_base + w * 4);
+    let src1 = if y1.is_some() { rgba.get(row1_base..row1_base + w * 4) } else { None };
+
+    let mut ty = [0f32; TILE_PX];
+    let mut tb = [0f32; TILE_PX];
+    let mut tr = [0f32; TILE_PX];
+    let mut us = [0f32; TILE_CHROMA];
+    let mut vs = [0f32; TILE_CHROMA];
+
+    let mut x0 = 0usize;
+    let mut cx0 = 0usize;
+    while x0 < w {
+        let px_n = (w - x0).min(TILE_PX);
+        let ch_n = (cw - cx0).min(TILE_CHROMA);
+        us[..ch_n].fill(0.0);
+        vs[..ch_n].fill(0.0);
+
+        let mut process_row = |src_row: &[u8], y_out: &mut [u8]| {
+            let src_slice = &src_row[x0 * 4..(x0 + px_n) * 4];
+            for (p, (yy, (b, r))) in src_slice.as_chunks::<4>().0.iter().zip(ty[..px_n].iter_mut().zip(tb[..px_n].iter_mut().zip(tr[..px_n].iter_mut()))) {
+                let (pr, pg, pb) = (usize::from(p[0]), usize::from(p[1]), usize::from(p[2]));
+                *yy = t.kr[pr] + t.kg[pg] + t.kb[pb];
+                *b = t.unit[pb];
+                *r = t.unit[pr];
+            }
+            for (o, &yy) in y_out[x0..x0 + px_n].iter_mut().zip(&ty[..px_n]) {
+                *o = code8(16.0 + 219.0 * yy);
+            }
+            for (b, &yy) in tb[..px_n].iter_mut().zip(&ty[..px_n]) {
+                *b = (*b - yy) / 1.8556;
+            }
+            for (r, &yy) in tr[..px_n].iter_mut().zip(&ty[..px_n]) {
+                *r = (*r - yy) / 1.5748;
+            }
+            let pairs = px_n / 2;
+            for (acc, pair) in us[..pairs].iter_mut().zip(tb[..pairs * 2].as_chunks::<2>().0) {
+                *acc += pair[0];
+                *acc += pair[1];
+            }
+            for (acc, pair) in vs[..pairs].iter_mut().zip(tr[..pairs * 2].as_chunks::<2>().0) {
+                *acc += pair[0];
+                *acc += pair[1];
+            }
+            if px_n % 2 == 1 {
+                us[ch_n - 1] += tb[px_n - 1];
+                vs[ch_n - 1] += tr[px_n - 1];
+            }
+        };
+
+        if let Some(s0) = src0 {
+            process_row(s0, y0);
+        }
+        if let (Some(s1), Some(y1_row)) = (src1, y1.as_deref_mut()) {
+            process_row(s1, y1_row);
+        }
+
+        let full_pairs = px_n / 2;
+        let pair_scale = if rows == 2 { 0.25f32 } else { 0.5f32 };
+        for j in 0..full_pairs {
+            ur[cx0 + j] = code8(128.0 + 224.0 * us[j] * pair_scale);
+            vr[cx0 + j] = code8(128.0 + 224.0 * vs[j] * pair_scale);
+        }
+        if px_n % 2 == 1 {
+            let j = ch_n - 1;
+            let odd_scale = if rows == 2 { 0.5f32 } else { 1.0f32 };
+            ur[cx0 + j] = code8(128.0 + 224.0 * us[j] * odd_scale);
+            vr[cx0 + j] = code8(128.0 + 224.0 * vs[j] * odd_scale);
+        }
+
+        x0 += px_n;
+        cx0 += ch_n;
+    }
+}
+
+/// BT.709 limited-range 8-bit 4:2:0 from straight RGBA8 (2×2 chroma average), single-threaded.
+/// Used inside frame-parallel `prepare_ahead` workers to avoid nested Rayon scheduling overhead.
+pub(crate) fn rgba_to_yuv420_8_serial(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) {
+    if !covers(rgba.len(), w, h, 4) {
+        y.clear();
+        u.clear();
+        v.clear();
+        return;
+    }
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    y.resize(w * h, 0);
+    u.resize(cw * ch, 0);
+    v.resize(cw * ch, 0);
+    let t = bt709_tables();
+    for (cy, (yr, (ur, vr))) in y.chunks_mut(w * 2).zip(u.chunks_mut(cw).zip(v.chunks_mut(cw))).enumerate() {
+        convert_row_pair_420_8(rgba, w, cy, yr, (ur, vr), t);
+    }
+}
+
 /// BT.709 limited-range 8-bit 4:2:0 from straight RGBA8 (2×2 chroma average).
 pub fn rgba_to_yuv420_8(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) {
     if !covers(rgba.len(), w, h, 4) {
@@ -137,59 +267,14 @@ pub fn rgba_to_yuv420_8(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mu
     y.resize(w * h, 0);
     u.resize(cw * ch, 0);
     v.resize(cw * ch, 0);
-    // per-code tables of exactly the products the formula takes: `c / 255.0` and `k * (c / 255.0)`
-    let unit: [f32; 256] = std::array::from_fn(|c| c as f32 / 255.0);
-    let (kr, kg, kb): ([f32; 256], [f32; 256], [f32; 256]) =
-        (std::array::from_fn(|c| 0.2126 * unit[c]), std::array::from_fn(|c| 0.7152 * unit[c]), std::array::from_fn(|c| 0.0722 * unit[c]));
-    // Per row: gather the luma sums, then the vectorisable part (codes, chroma differences) over
-    // whole rows, then add the differences pairwise in the order the per-pixel loop added them.
-    let rows_init = || (vec![0f32; w], vec![0f32; w], vec![0f32; w], vec![0f32; cw], vec![0f32; cw]);
-    y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each_init(
-        rows_init,
-        |(ty, tb, tr, us, vs), (cy, (yr, (ur, vr)))| {
-            let rows = yr.len() / w;
-            us.fill(0.0);
-            vs.fill(0.0);
-            for (dy, yrow) in yr.chunks_exact_mut(w).enumerate() {
-                let row = cy * 2 + dy;
-                let Some(src) = rgba.get(row * w * 4..(row + 1) * w * 4) else { continue };
-                for (p, (yy, (b, r))) in src.as_chunks::<4>().0.iter().zip(ty.iter_mut().zip(tb.iter_mut().zip(tr.iter_mut()))) {
-                    let (pr, pg, pb) = (usize::from(p[0]), usize::from(p[1]), usize::from(p[2]));
-                    *yy = kr[pr] + kg[pg] + kb[pb];
-                    *b = unit[pb];
-                    *r = unit[pr];
-                }
-                for (o, &yy) in yrow.iter_mut().zip(ty.iter()) {
-                    *o = code8(16.0 + 219.0 * yy);
-                }
-                for (b, &yy) in tb.iter_mut().zip(ty.iter()) {
-                    *b = (*b - yy) / 1.8556;
-                }
-                for (r, &yy) in tr.iter_mut().zip(ty.iter()) {
-                    *r = (*r - yy) / 1.5748;
-                }
-                for (acc, pair) in us.iter_mut().zip(tb.as_chunks::<2>().0) {
-                    *acc += pair[0];
-                    *acc += pair[1];
-                }
-                for (acc, pair) in vs.iter_mut().zip(tr.as_chunks::<2>().0) {
-                    *acc += pair[0];
-                    *acc += pair[1];
-                }
-                if w % 2 == 1 {
-                    // the odd last column has a chroma sample of its own
-                    us[cw - 1] += tb[w - 1];
-                    vs[cw - 1] += tr[w - 1];
-                }
-            }
-            for (cx, (uo, vo)) in ur.iter_mut().zip(vr.iter_mut()).enumerate() {
-                // pixels averaged into this chroma sample: 2 per row (1 in an odd last column), `rows` rows
-                let cnt = ((w - 2 * cx).min(2) * rows) as f32;
-                *uo = code8(128.0 + 224.0 * us[cx] / cnt);
-                *vo = code8(128.0 + 224.0 * vs[cx] / cnt);
-            }
-        },
-    );
+    let t = bt709_tables();
+    y.par_chunks_mut(w * 2)
+        .with_min_len(8)
+        .zip(u.par_chunks_mut(cw).with_min_len(8).zip(v.par_chunks_mut(cw).with_min_len(8)))
+        .enumerate()
+        .for_each(|(cy, (yr, (ur, vr)))| {
+            convert_row_pair_420_8(rgba, w, cy, yr, (ur, vr), t);
+        });
 }
 
 /// BT.709 limited-range 10-bit 4:2:0 (code values 0..1023) from straight RGBA8, for High 10: the

@@ -1,15 +1,17 @@
 //! Royalty-free exports from Splicy's own encoders: VP9 (WebM) and AV1 (MP4) pictures, Opus
 //! sound, and the WebM writer. All three codecs are pure Rust (craft-libs), so they run wherever
 //! Splicy runs, SexOS included, with no hardware encoder.
-use super::convert::rgba_to_yuv420_8;
+use super::convert::{rgba_to_yuv420_8, rgba_to_yuv420_8_serial};
 use super::format::{ExportSettings, Format};
-use super::registry::{AudioEncoder, EncodedPacket, EncoderFrame, VideoEncoder};
+use super::registry::{AudioEncoder, EncodedPacket, EncoderFrame, PrepareAhead, VideoEncoder};
 use super::stats::{Stage, timed};
 use super::{ExportError, FrameRate, Out, Result, SampleEntry};
 use craft_audio_opus::opus::encoder::Encoder as OpusEncoder;
 use craft_media::matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
 use filmcraft_isobmff::{CodecConfig, FourCc, OpusConfig};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Opus codes 48 kHz only.
 pub const OPUS_RATE: u32 = 48_000;
@@ -17,6 +19,34 @@ pub const OPUS_RATE: u32 = 48_000;
 const OPUS_FRAME: usize = OpusEncoder::FRAME_SIZE;
 /// What WebM players decode before a seek point so Opus has settled (RFC 7845 recommends 80 ms).
 const OPUS_SEEK_PRE_ROLL_NS: u64 = 80_000_000;
+
+/// Maximum concurrent GOPs in flight for VP9 / AV1 parallel encoding.
+const MAX_IN_FLIGHT_GOPS: usize = 10;
+/// Memory budget for queued YUV420 frames across in-flight GOPs (2 GiB; workers recycle frames as
+/// soon as each frame is coded).
+const GOP_MEM_BUDGET: u64 = 2 << 30;
+/// Recycled YUV420 plane sets kept in the encoder's buffer pool.
+const MAX_YUV_POOL: usize = 32;
+
+type Yuv420 = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+/// Deterministic GOP pipeline depth derived purely from picture size and keyframe interval so
+/// output bytes and mux interleaving are identical across any core count.
+fn gop_pipeline_depth(w: u32, h: u32, gop_len: usize) -> usize {
+    let cw = u64::from(w).div_ceil(2);
+    let ch = u64::from(h).div_ceil(2);
+    let frame_bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_add(cw.saturating_mul(ch).saturating_mul(2)).max(1);
+    let gop_bytes = frame_bytes.saturating_mul(gop_len.max(1) as u64).max(1);
+    usize::try_from((GOP_MEM_BUDGET / gop_bytes).clamp(1, MAX_IN_FLIGHT_GOPS as u64)).unwrap_or(1)
+}
+
+/// Recycle a YUV420 plane set back into `pool` when it has space.
+fn recycle_yuv(pool: &Mutex<Vec<Yuv420>>, planes: Yuv420) {
+    let mut g = pool.lock().unwrap_or_else(PoisonError::into_inner);
+    if g.len() < MAX_YUV_POOL {
+        g.push(planes);
+    }
+}
 
 /// The Opus bit rate (kbit/s) for the Audio Bitrate setting: at most 96 kbit/s a channel (Opus is
 /// transparent well below that) and at least 16.
@@ -29,44 +59,193 @@ fn encode_error(e: impl std::fmt::Display) -> ExportError {
     ExportError::Encode(e.to_string())
 }
 
-/// 8-bit limited-range BT.709 4:2:0 planes of an SDR picture (both encoders take SDR only).
-fn yuv420(f: &EncoderFrame, y: &mut Vec<u8>, u: &mut Vec<u8>, v: &mut Vec<u8>) {
-    timed(Stage::Convert, || rgba_to_yuv420_8(f.rgba, f.width as usize, f.height as usize, y, u, v));
-}
-
 fn keyint(s: &ExportSettings, rate: FrameRate) -> u32 {
     s.keyframe_distance.filter(|k| *k > 0).unwrap_or_else(|| (rate.num as f64 / rate.den as f64 * 2.0).round().max(1.0) as u32)
 }
 
+/// One frame sent to a GOP worker.
+struct GopFrame {
+    index: u64,
+    planes: Yuv420,
+}
+
+/// Parallel GOP encoder harness shared by VP9 and AV1.
+///
+/// Both pure-Rust encoders are single-threaded per frame, and every keyframe resets all decoder
+/// state (reference frames and probability tables), so each `gop_len`-frame GOP can be coded
+/// independently on a worker pool. Each GOP uses a fresh encoder instance and packets are drained
+/// at deterministic GOP boundaries (`max_in_flight`), keeping output bit-for-bit identical on any
+/// core count.
+struct GopPipeline<F> {
+    gop_len: usize,
+    max_in_flight: usize,
+    in_gop: usize,
+    current_tx: Option<Sender<GopFrame>>,
+    in_flight: VecDeque<Receiver<Result<Vec<EncodedPacket>>>>,
+    /// Synchronous fallback state (1-thread / wasm32): accumulates the open GOP and buffers coded
+    /// GOPs to drain at the exact same `max_in_flight` boundary as the parallel pool.
+    sync_rx: Option<Receiver<GopFrame>>,
+    sync_ready: VecDeque<Vec<EncodedPacket>>,
+    pool: Option<rayon::ThreadPool>,
+    ready: Arc<Mutex<HashMap<u64, Yuv420>>>,
+    yuv_pool: Arc<Mutex<Vec<Yuv420>>>,
+    encode_gop: Arc<F>,
+}
+
+impl<F> GopPipeline<F>
+where
+    F: Fn(Receiver<GopFrame>, &Mutex<Vec<Yuv420>>) -> Result<Vec<EncodedPacket>> + Send + Sync + 'static,
+{
+    fn new(w: u32, h: u32, gop_len: usize, encode_gop: F) -> Self {
+        let gop_len = gop_len.max(1);
+        let max_in_flight = gop_pipeline_depth(w, h, gop_len);
+        let threads = if cfg!(target_arch = "wasm32") { 1 } else { rayon::current_num_threads().min(max_in_flight).max(1) };
+        let pool = if threads > 1 {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("filmcraft-gop-{i}")).build().ok()
+        } else {
+            None
+        };
+        Self {
+            gop_len,
+            max_in_flight,
+            in_gop: 0,
+            current_tx: None,
+            in_flight: VecDeque::new(),
+            sync_rx: None,
+            sync_ready: VecDeque::new(),
+            pool,
+            ready: Arc::new(Mutex::new(HashMap::new())),
+            yuv_pool: Arc::new(Mutex::new(Vec::new())),
+            encode_gop: Arc::new(encode_gop),
+        }
+    }
+
+    fn take_planes(&self, f: &EncoderFrame) -> Yuv420 {
+        let (w, h) = (f.width as usize, f.height as usize);
+        let chroma = w.div_ceil(2) * h.div_ceil(2);
+        let prepared = {
+            let mut ready = self.ready.lock().unwrap_or_else(PoisonError::into_inner);
+            let mine = ready.remove(&f.index);
+            ready.retain(|&i, _| i > f.index);
+            mine
+        };
+        if let Some(yuv) = prepared.filter(|(y, u, v)| y.len() == w * h && u.len() == chroma && v.len() == chroma) {
+            return yuv;
+        }
+        let (mut y, mut u, mut v) = self.yuv_pool.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_default();
+        timed(Stage::Convert, || rgba_to_yuv420_8(f.rgba, w, h, &mut y, &mut u, &mut v));
+        (y, u, v)
+    }
+
+    fn spawn_gop(&mut self) -> Sender<GopFrame> {
+        let (frame_tx, frame_rx) = mpsc::channel();
+        if let Some(pool) = &self.pool {
+            let (res_tx, res_rx) = mpsc::channel();
+            self.in_flight.push_back(res_rx);
+            let worker = self.encode_gop.clone();
+            let yuv_pool = self.yuv_pool.clone();
+            pool.spawn(move || {
+                let res = worker(frame_rx, &yuv_pool);
+                let _ = res_tx.send(res);
+            });
+        } else {
+            self.sync_rx = Some(frame_rx);
+        }
+        frame_tx
+    }
+
+    fn push(&mut self, f: &EncoderFrame) -> Result<Vec<EncodedPacket>> {
+        let planes = self.take_planes(f);
+        if self.current_tx.is_none() {
+            self.current_tx = Some(self.spawn_gop());
+        }
+        if let Some(tx) = &self.current_tx {
+            tx.send(GopFrame { index: f.index, planes }).map_err(|_| ExportError::Encode("GOP worker stopped unexpectedly".into()))?;
+        }
+        self.in_gop += 1;
+        if self.in_gop >= self.gop_len {
+            self.current_tx = None;
+            self.in_gop = 0;
+            if let Some(rx) = self.sync_rx.take() {
+                let packets = (self.encode_gop)(rx, &self.yuv_pool)?;
+                self.sync_ready.push_back(packets);
+                if self.sync_ready.len() >= self.max_in_flight {
+                    return Ok(self.sync_ready.pop_front().unwrap_or_default());
+                }
+            } else if self.in_flight.len() >= self.max_in_flight {
+                return self.recv_next();
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    fn recv_next(&mut self) -> Result<Vec<EncodedPacket>> {
+        let Some(rx) = self.in_flight.pop_front() else {
+            return Ok(Vec::new());
+        };
+        rx.recv().map_err(|_| ExportError::Encode("GOP worker dropped without result".into()))?
+    }
+
+    fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
+        self.current_tx = None;
+        self.in_gop = 0;
+        let mut out = Vec::new();
+        if let Some(rx) = self.sync_rx.take() {
+            let packets = (self.encode_gop)(rx, &self.yuv_pool)?;
+            self.sync_ready.push_back(packets);
+        }
+        while let Some(packets) = self.sync_ready.pop_front() {
+            out.extend(packets);
+        }
+        while !self.in_flight.is_empty() {
+            out.extend(self.recv_next()?);
+        }
+        Ok(out)
+    }
+
+    fn prepare_ahead(&self) -> Option<PrepareAhead> {
+        let (ready, yuv_pool) = (self.ready.clone(), self.yuv_pool.clone());
+        Some(Arc::new(move |f: &EncoderFrame| {
+            let (mut y, mut u, mut v) = yuv_pool.lock().unwrap_or_else(PoisonError::into_inner).pop().unwrap_or_default();
+            timed(Stage::Convert, || rgba_to_yuv420_8_serial(f.rgba, f.width as usize, f.height as usize, &mut y, &mut u, &mut v));
+            ready.lock().unwrap_or_else(PoisonError::into_inner).insert(f.index, (y, u, v));
+        }))
+    }
+}
+
+impl<F> Drop for GopPipeline<F> {
+    fn drop(&mut self) {
+        // Close the current GOP channel so any in-flight workers finish cleanly on cancellation.
+        self.current_tx = None;
+    }
+}
+
 /// VP9 profile 0 for WebM. One packet per picture, no reordering.
 struct Vp9 {
-    enc: craft_video::vp9::Vp9Encoder,
     w: u32,
     h: u32,
     rate: FrameRate,
-    planes: (Vec<u8>, Vec<u8>, Vec<u8>),
+    vpcc: Vec<u8>,
+    pipe: GopPipeline<Box<dyn Fn(Receiver<GopFrame>, &Mutex<Vec<Yuv420>>) -> Result<Vec<EncodedPacket>> + Send + Sync>>,
 }
 
 impl VideoEncoder for Vp9 {
     fn sample_entry(&self) -> SampleEntry {
         // WebM needs no codec private data; this entry only describes the stream
         let fourcc = FourCc(*b"vp09");
-        SampleEntry::video(fourcc, CodecConfig::Unknown { fourcc, raw: self.enc.vpcc() }, self.w as u16, self.h as u16)
+        SampleEntry::video(fourcc, CodecConfig::Unknown { fourcc, raw: self.vpcc.clone() }, self.w as u16, self.h as u16)
     }
     fn timescale(&self) -> u32 {
         self.rate.num as u32
     }
     fn encode(&mut self, f: &EncoderFrame) -> Result<Vec<EncodedPacket>> {
-        let (y, u, v) = &mut self.planes;
-        yuv420(f, y, u, v);
-        let coded = self.enc.encode_frame(y, u, v, false);
-        if coded.is_empty() {
-            return Err(ExportError::Encode(format!("VP9: picture {} is not {}x{}", f.index, self.w, self.h)));
-        }
-        Ok(vec![EncodedPacket { data: coded.data, key: coded.key, duration: self.rate.den as u32, composition_offset: 0 }])
+        self.pipe.push(f)
     }
     fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
-        Ok(Vec::new())
+        self.pipe.flush()
+    }
+    fn prepare_ahead(&self) -> Option<PrepareAhead> {
+        self.pipe.prepare_ahead()
     }
 }
 
@@ -74,51 +253,62 @@ pub(crate) fn vp9_factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &E
     if format != Format::Webm {
         return None;
     }
+    let gop_len = keyint(s, rate);
     let cfg = craft_video::vp9::EncoderConfig {
         width: w,
         height: h,
-        keyframe_interval: keyint(s, rate),
+        keyframe_interval: gop_len,
         target_kbps: Some(s.bitrate_kbps.max(100)),
         frame_rate: rate.num as f64 / rate.den.max(1) as f64,
         ..Default::default()
     };
-    let enc = craft_video::vp9::Vp9Encoder::new(cfg);
-    Some(Ok(Box::new(Vp9 { enc, w, h, rate, planes: Default::default() })))
+    let vpcc = craft_video::vp9::Vp9Encoder::new(cfg.clone()).vpcc();
+    let duration = rate.den as u32;
+    let worker: Box<dyn Fn(Receiver<GopFrame>, &Mutex<Vec<Yuv420>>) -> Result<Vec<EncodedPacket>> + Send + Sync> =
+        Box::new(move |rx, yuv_pool| {
+            let mut enc = craft_video::vp9::Vp9Encoder::new(cfg.clone());
+            let mut packets = Vec::with_capacity(gop_len as usize);
+            while let Ok(gf) = rx.recv() {
+                let (y, u, v) = gf.planes;
+                let coded = enc.encode_frame(&y, &u, &v, false);
+                recycle_yuv(yuv_pool, (y, u, v));
+                if coded.is_empty() {
+                    return Err(ExportError::Encode(format!("VP9: picture {} is not {}x{}", gf.index, w, h)));
+                }
+                packets.push(EncodedPacket { data: coded.data, key: coded.key, duration, composition_offset: 0 });
+            }
+            Ok(packets)
+        });
+    let pipe = GopPipeline::new(w, h, gop_len as usize, worker);
+    Some(Ok(Box::new(Vp9 { w, h, rate, vpcc, pipe })))
 }
 
 /// AV1 Main (8-bit 4:2:0) for MP4: one temporal unit per picture, the sequence header in `av1C`
 /// and in front of every key frame.
 struct Av1 {
-    enc: craft_video::av1::Encoder,
     w: u32,
     h: u32,
     rate: FrameRate,
-    planes: (Vec<u8>, Vec<u8>, Vec<u8>),
-    wide: [Vec<u16>; 3],
+    av1c: Vec<u8>,
+    pipe: GopPipeline<Box<dyn Fn(Receiver<GopFrame>, &Mutex<Vec<Yuv420>>) -> Result<Vec<EncodedPacket>> + Send + Sync>>,
 }
 
 impl VideoEncoder for Av1 {
     fn sample_entry(&self) -> SampleEntry {
-        let cfg = filmcraft_isobmff::Av1Config::parse(&self.enc.av1c()).unwrap_or_default();
+        let cfg = filmcraft_isobmff::Av1Config::parse(&self.av1c).unwrap_or_default();
         SampleEntry::av1(cfg, self.w as u16, self.h as u16)
     }
     fn timescale(&self) -> u32 {
         self.rate.num as u32
     }
     fn encode(&mut self, f: &EncoderFrame) -> Result<Vec<EncodedPacket>> {
-        let (y, u, v) = &mut self.planes;
-        yuv420(f, y, u, v);
-        for (wide, narrow) in self.wide.iter_mut().zip([&*y, &*u, &*v]) {
-            wide.clear();
-            wide.extend(narrow.iter().map(|&s| u16::from(s)));
-        }
-        let cw = (self.w as usize).div_ceil(2);
-        let frame = craft_video::av1::Frame { y: &self.wide[0], u: &self.wide[1], v: &self.wide[2], y_stride: self.w as usize, uv_stride: cw };
-        let p = self.enc.encode(&frame).map_err(encode_error)?;
-        Ok(vec![EncodedPacket { data: p.data, key: p.keyframe, duration: self.rate.den as u32, composition_offset: 0 }])
+        self.pipe.push(f)
     }
     fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
-        Ok(Vec::new())
+        self.pipe.flush()
+    }
+    fn prepare_ahead(&self) -> Option<PrepareAhead> {
+        self.pipe.prepare_ahead()
     }
 }
 
@@ -126,14 +316,39 @@ pub(crate) fn av1_factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &E
     if format != Format::Av1 {
         return None;
     }
+    let gop_len = keyint(s, rate);
     let mut cfg = craft_video::av1::EncoderConfig::new(w, h, rate.num as u32, rate.den as u32);
     cfg.rate = craft_video::av1::RateControl::Bitrate { kbps: s.bitrate_kbps.max(100) };
-    cfg.keyint = keyint(s, rate);
-    Some(
-        craft_video::av1::Encoder::new(cfg)
-            .map(|enc| Box::new(Av1 { enc, w, h, rate, planes: Default::default(), wide: Default::default() }) as Box<dyn VideoEncoder>)
-            .map_err(encode_error),
-    )
+    cfg.keyint = gop_len;
+    let probe = match craft_video::av1::Encoder::new(cfg.clone()) {
+        Ok(enc) => enc,
+        Err(e) => return Some(Err(encode_error(e))),
+    };
+    let av1c = probe.av1c();
+    let duration = rate.den as u32;
+    let cw = (w as usize).div_ceil(2);
+    let worker: Box<dyn Fn(Receiver<GopFrame>, &Mutex<Vec<Yuv420>>) -> Result<Vec<EncodedPacket>> + Send + Sync> =
+        Box::new(move |rx, yuv_pool| {
+            let mut enc = craft_video::av1::Encoder::new(cfg.clone()).map_err(encode_error)?;
+            let mut wide: [Vec<u16>; 3] = Default::default();
+            let mut packets = Vec::with_capacity(gop_len as usize);
+            while let Ok(gf) = rx.recv() {
+                let (y, u, v) = gf.planes;
+                for (dst, src) in wide.iter_mut().zip([&y, &u, &v]) {
+                    dst.resize(src.len(), 0);
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = u16::from(s);
+                    }
+                }
+                recycle_yuv(yuv_pool, (y, u, v));
+                let frame = craft_video::av1::Frame { y: &wide[0], u: &wide[1], v: &wide[2], y_stride: w as usize, uv_stride: cw };
+                let p = enc.encode(&frame).map_err(encode_error)?;
+                packets.push(EncodedPacket { data: p.data, key: p.keyframe, duration, composition_offset: 0 });
+            }
+            Ok(packets)
+        });
+    let pipe = GopPipeline::new(w, h, gop_len as usize, worker);
+    Some(Ok(Box::new(Av1 { w, h, rate, av1c, pipe })))
 }
 
 /// Opus, 20 ms packets, for WebM and for AV1 MP4 (`Opus` + `dOps`).

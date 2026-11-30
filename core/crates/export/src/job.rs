@@ -415,6 +415,21 @@ impl Exporter {
         self.pipe.rate.tick_of(f).to_units_floor(sr as i64)
     }
 
+    fn write_encoded_audio(&mut self, aus: Option<Vec<Vec<u8>>>) -> Result<()> {
+        let Some(aus) = aus else { return Ok(()) };
+        if let Some(m) = self.webm.as_mut() {
+            return m.write_audio(aus);
+        }
+        let Some(at) = self.at else { return Ok(()) };
+        let frame_size = self.aenc.as_ref().map_or(0, |a| a.frame_size());
+        let mux = self.mux.as_mut().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
+        for au in aus {
+            mux.write_sample(at, WriteSample { data: &au, duration: frame_size, composition_offset: 0, is_sync: true })
+                .map_err(|e| ExportError::Io(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn write_audio(&mut self, planar: Option<Vec<Vec<f32>>>) -> Result<()> {
         if let Some(m) = self.mxf.as_mut() {
             return match planar {
@@ -710,6 +725,66 @@ impl Exporter {
         // taken right here, on the thread that pulled, before other work can touch the flag
         if filmcraft_media::pending::take() {
             return Ok(Encoded::Pending);
+        }
+        if self.overlapping() && self.aenc.is_some() && !cuts.is_empty() && !self.settings.format.is_mxf() {
+            let mut aenc = self.aenc.take();
+            let mut batch_packets = Vec::with_capacity(frames.len());
+            let mut audio_res: Result<Vec<Option<Vec<Vec<u8>>>>> = Ok(Vec::new());
+            let video_res: Result<()> = std::thread::scope(|s| {
+                let audio_handle = s.spawn(|| {
+                    let t = web_time::Instant::now();
+                    let mut out = Vec::with_capacity(mixed.len());
+                    let res = (|| -> Result<()> {
+                        if let Some(enc) = aenc.as_mut() {
+                            for pcm in mixed {
+                                match pcm {
+                                    Some(buf) if buf.first().is_some_and(|c| !c.is_empty()) => out.push(Some(enc.encode(&buf)?)),
+                                    _ => out.push(None),
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    note_stage(Stage::Audio, t.elapsed());
+                    (aenc, res.map(|()| out))
+                });
+                let vres = (|| -> Result<()> {
+                    for (k, frame) in frames.into_iter().enumerate() {
+                        let fi = f + k as i64;
+                        let packets = timed(Stage::Encode, || self.encode(std::slice::from_ref(&frame), fi))?;
+                        batch_packets.push(packets);
+                    }
+                    Ok(())
+                })();
+                match audio_handle.join() {
+                    Ok((returned_aenc, res)) => {
+                        self.aenc = returned_aenc;
+                        audio_res = res;
+                    }
+                    Err(_) => {
+                        audio_res = Err(ExportError::Encode("internal error while encoding audio".into()));
+                    }
+                }
+                vres
+            });
+            video_res?;
+            let mut encoded_audio = audio_res?.into_iter();
+            for (k, packets) in batch_packets.into_iter().enumerate() {
+                let fi = f + k as i64;
+                self.queued.extend(packets);
+                if cuts.contains(&(fi + 1)) {
+                    timed(Stage::Mux, || -> Result<()> {
+                        if self.mux.is_none() && self.mxf.is_none() && self.webm.is_none() {
+                            self.open_mux()?;
+                        }
+                        let packets = std::mem::take(&mut self.queued);
+                        self.write_video(packets)
+                    })?;
+                    let aus = encoded_audio.next().flatten();
+                    timed(Stage::Audio, || self.write_encoded_audio(aus))?;
+                }
+            }
+            return Ok(Encoded::Done);
         }
         let mut mixed = mixed.into_iter();
         for (k, frame) in frames.into_iter().enumerate() {
