@@ -32,28 +32,28 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
         // ---- Top transport / BPM / Master bar
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("VJ WORKSTATION").font(Tokens::semibold(13.0)).color(t.accent));
+            ui.label(egui::RichText::new(crate::i18n::to_uppercase(tl!("VJ Workstation"))).font(Tokens::semibold(13.0)).color(t.accent));
             ui.separator();
             ui.label(egui::RichText::new(format!("{:.1} BPM", deck.bpm)).font(Tokens::semibold(12.5)).color(t.text));
-            if ui.button("Tap Tempo").clicked() {
+            if ui.button(tl!("Tap Tempo")).clicked() {
                 actions.push(("vj.tapTempo".into(), json!({"nowMs": now_ms})));
             }
-            if ui.button("Populate Deck").clicked() {
+            if ui.button(tl!("Populate Deck")).clicked() {
                 actions.push(("vj.populateDemoDeck".into(), json!({})));
             }
-            if ui.button("Clear All").clicked() {
+            if ui.button(tl!("Clear All")).clicked() {
                 actions.push(("vj.clearAll".into(), json!({})));
             }
             ui.separator();
-            let blackout_lbl = if deck.blackout { "BLACKOUT [ON]" } else { "Blackout" };
+            let blackout_lbl = if deck.blackout { format!("{} [ON]", crate::i18n::to_uppercase(tl!("Blackout"))) } else { tl!("Blackout").to_string() };
             if ui.selectable_label(deck.blackout, blackout_lbl).clicked() {
                 actions.push(("vj.setMaster".into(), json!({"blackout": !deck.blackout})));
             }
-            let strobe_lbl = if deck.strobe { "STROBE [ON]" } else { "Strobe" };
+            let strobe_lbl = if deck.strobe { format!("{} [ON]", crate::i18n::to_uppercase(tl!("Strobe"))) } else { tl!("Strobe").to_string() };
             if ui.selectable_label(deck.strobe, strobe_lbl).clicked() {
                 actions.push(("vj.setMaster".into(), json!({"strobe": !deck.strobe})));
             }
-            let freeze_lbl = if deck.freeze { "FREEZE [ON]" } else { "Freeze" };
+            let freeze_lbl = if deck.freeze { format!("{} [ON]", crate::i18n::to_uppercase(tl!("Freeze"))) } else { tl!("Freeze").to_string() };
             if ui.selectable_label(deck.freeze, freeze_lbl).clicked() {
                 actions.push(("vj.setMaster".into(), json!({"freeze": !deck.freeze})));
             }
@@ -63,7 +63,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
         // ---- Scenes (1–8) + Perf Mode bar
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Scenes:").font(Tokens::semibold(11.5)).color(t.accent));
+            ui.label(egui::RichText::new(format!("{}:", tl!("Scenes"))).font(Tokens::semibold(11.5)).color(t.accent));
             for slot in 0..8usize {
                 let has_snap = deck.scenes.get(slot).and_then(|s| s.as_ref()).is_some();
                 let is_active = deck.active_scene == Some(slot);
@@ -81,7 +81,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     actions.push(("vj.storeScene".into(), json!({"slot": slot})));
                 }
             }
-            if ui.small_button("Store").on_hover_text("Store current deck into active/next scene slot").clicked() {
+            if ui.small_button(tl!("Store")).on_hover_text("Store current deck into active/next scene slot").clicked() {
                 let target_slot = deck
                     .active_scene
                     .or_else(|| deck.scenes.iter().position(|s| s.is_none()))
@@ -89,11 +89,15 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 actions.push(("vj.storeScene".into(), json!({"slot": target_slot})));
             }
             ui.separator();
-            if ui.add_sized([90.0, 16.0], egui::Slider::new(&mut scene_morph, 0.0..=1.0).text("Morph")).changed() {
+            if ui.add_sized([90.0, 16.0], egui::Slider::new(&mut scene_morph, 0.0..=1.0).text(tl!("Morph"))).changed() {
                 scene_morph_changed = true;
             }
             ui.separator();
-            let perf_lbl = if deck.performance_mode { "PERF MODE [ON]" } else { "Perf Mode" };
+            let perf_lbl = if deck.performance_mode {
+                format!("{} [ON]", crate::i18n::to_uppercase(tl!("Live Performance")))
+            } else {
+                tl!("Live Performance").to_string()
+            };
             if ui.selectable_label(deck.performance_mode, perf_lbl).clicked() {
                 actions.push(("vj.setMaster".into(), json!({"performanceMode": !deck.performance_mode})));
             }
@@ -103,14 +107,14 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
         // ---- A/B Crossfader & Master Opacity
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("A/B Crossfader").color(t.text_dim).size(11.5));
+            ui.label(egui::RichText::new(tl!("A/B Crossfader")).color(t.text_dim).size(11.5));
             let mut xf = deck.crossfader;
             if ui.add(egui::Slider::new(&mut xf, 0.0..=1.0).text("A ↔ B")).changed() {
                 actions.push(("vj.setCrossfader".into(), json!({"value": xf})));
             }
             ui.separator();
             let mut master = deck.master_opacity;
-            if ui.add(egui::Slider::new(&mut master, 0.0..=1.0).text("Master")).changed() {
+            if ui.add(egui::Slider::new(&mut master, 0.0..=1.0).text(tl!("Master"))).changed() {
                 actions.push(("vj.setMaster".into(), json!({"opacity": master})));
             }
         });
@@ -226,7 +230,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
         // ---- Live Augmentation FX Rack (Master / Quick Add)
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("Live Master FX:").font(Tokens::semibold(11.5)).color(t.text));
+            ui.label(egui::RichText::new(format!("{}:", tl!("Live Master FX"))).font(Tokens::semibold(11.5)).color(t.text));
             for (kind, label) in [
                 ("rgb_split", "+ RGB Split"),
                 ("crt_vhs", "+ CRT / VHS"),
@@ -264,7 +268,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         // ---- 3D SDF Psychedelic Fractal Generator
         let frac = &deck.fractal;
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("3D SDF Fractals:").font(Tokens::semibold(11.5)).color(t.accent));
+            ui.label(egui::RichText::new(format!("{}:", tl!("3D Fractals"))).font(Tokens::semibold(11.5)).color(t.accent));
             let en_lbl = if frac.enabled { "ENABLED [ON]" } else { "Enable" };
             if ui.selectable_label(frac.enabled, en_lbl).clicked() {
                 actions.push(("vj.setFractal".into(), json!({"enabled": !frac.enabled})));
@@ -281,7 +285,7 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             let mut morph = frac.morph;
-            if ui.add(egui::Slider::new(&mut morph, 0.0..=1.0).text("Morph")).changed() {
+            if ui.add(egui::Slider::new(&mut morph, 0.0..=1.0).text(tl!("Morph"))).changed() {
                 actions.push(("vj.setFractal".into(), json!({"morph": morph})));
             }
             let mut fold = frac.fold_scale;
@@ -304,8 +308,12 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
         // ---- Universal MIDI 1.0 & OSC 1.0 Controller Mapping + Learn
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("MIDI / OSC:").font(Tokens::semibold(11.5)).color(t.accent));
-            let learn_lbl = if is_learning { "LEARN [ARMED — Move Knob/Key]" } else { "MIDI/OSC Learn (Crossfader)" };
+            ui.label(egui::RichText::new(format!("{}:", tl!("MIDI / OSC"))).font(Tokens::semibold(11.5)).color(t.accent));
+            let learn_lbl = if is_learning {
+                format!("{} [ARMED]", crate::i18n::to_uppercase(tl!("Learn")))
+            } else {
+                format!("{} ({})", tl!("Learn"), tl!("A/B Crossfader"))
+            };
             if ui.selectable_label(is_learning, learn_lbl).clicked() {
                 if is_learning {
                     actions.push(("control.learnCancel".into(), json!({})));

@@ -137,11 +137,17 @@ impl WgpuEngine {
             return None;
         }
 
+        let required_features = if adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
+            wgpu::Features::TEXTURE_COMPRESSION_BC
+        } else {
+            wgpu::Features::empty()
+        };
+
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("Splicy Studio GPU Compute"),
-                    required_features: wgpu::Features::empty(),
+                    required_features,
                     required_limits: wgpu::Limits::default(),
                     memory_hints: wgpu::MemoryHints::Performance,
                 },
@@ -248,6 +254,14 @@ impl WgpuEngine {
 
     pub fn pool_misses(&self) -> u64 {
         self.pool.pool_misses
+    }
+
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub(crate) fn queue(&self) -> &wgpu::Queue {
+        &self.queue
     }
 
     /// Execute a GPU compute pass (`GpuOp`) on `src_a` (and optional `src_b` for blend compositing),

@@ -1,6 +1,6 @@
 //! Restarts: a phrase said, then said again a moment later.
 //!
-//! Adapted from Scarlet's `restarts.ts` (MIT, github.com/Forward-Future/scarlet), the same
+//! Splicy Studio Transcript Polish restart detector (see `core/ATTRIBUTION.md`), using the same
 //! rules as SexOS's `sex-splice` crate. A speaker who stumbles starts the sentence over
 //! ("there's this like white, I don't know what that is, there's this like white stuff"), or a
 //! retake sits beside the take that replaced it. Both leave the same words twice within a few
@@ -165,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn restarts_are_found_as_scarlet_finds_them() {
+    fn restarts_are_detected_accurately() {
         assert_eq!(found("there's this like white, I don't know what that is, there's this like white stuff"), [(0, 4, 10, None)]);
         assert_eq!(found("you can you can see it"), [(0, 2, 2, None)]);
         assert_eq!(found("you can do it and you can"), []);

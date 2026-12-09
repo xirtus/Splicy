@@ -3,7 +3,7 @@
 //! Maps any MIDI Note, Control Change (CC), Pitch Bend, or Open Sound Control (OSC 1.0)
 //! address to **any** Splicy command and parameter (VJ clip pads, column scenes, A/B
 //! crossfader, layer opacity/blend/ChromaKey/LumaKey, 3D SDF fractal morph/fold/feedback,
-//! Lumetri grades, audio mixer faders, or Scarlet skills).
+//! Lumetri grades, audio mixer faders, or Splicy Smart Actions).
 //!
 //! Pure Rust, zero external crates, `#![forbid(unsafe_code)]`, works identically on macOS,
 //! Linux, Windows, and SexOS (`x86_64-sex-std`).

@@ -2,13 +2,13 @@ use filmcraft_engine::{Session, demo};
 use serde_json::json;
 
 #[test]
-fn scarlet_dec_2026_skills_end_to_end() {
+fn splicy_smart_actions_end_to_end() {
     let mut s = Session::default();
     let (proj, seq_id) = demo::demo_project(&s.media);
     s.project = std::sync::Arc::new(proj);
     s.state.active_sequence = Some(seq_id);
 
-    // 1. skills.list advertises all Scarlet skills
+    // 1. skills.list advertises all Splicy Smart Actions
     let listed = s.execute("skills.list", json!({})).unwrap();
     let skills = listed["skills"].as_array().unwrap();
     assert!(skills.len() >= 10, "expected >= 10 skills, got {}", skills.len());

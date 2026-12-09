@@ -413,7 +413,7 @@ impl AudioEffect for Limiter {
 // ---------------------------------------------------------------------------------------------
 
 /// One-pass dynamic speech leveler & two-pass loudness normalizer with true-peak ceiling
-/// (Scarlet `/even-levels` + Moan `SpeechLeveler`).
+/// (Splicy Studio `/even-levels` + Moan `SpeechLeveler`).
 ///
 /// * **One-Pass Dynamic** mode tracks short-term RMS energy and gently steers speech toward
 ///   `target_lufs` while freezing gain below `noise_gate_db` so silent room-tone pauses are

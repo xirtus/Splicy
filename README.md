@@ -44,14 +44,14 @@ Splicy Studio unifies **post-production editing** and **live visual performance*
 
 | Capability | 🎞️ Linear NLE Workstation | 🎛️ Non-Linear Live VJ Workstation |
 | :--- | :--- | :--- |
-| **Inspiration** | Premiere Pro, Final Cut Pro, Kdenlive, Shotcut, Scarlet | Resolume Arena, ArKaos GrandVJ, openVJ |
+| **Inspiration** | Premiere Pro, Final Cut Pro, Kdenlive, Shotcut | Resolume Arena, ArKaos GrandVJ, openVJ |
 | **Core Workflow** | Non-destructive magnetic timeline with ripple, roll, slip, slide, speed ramping & multi-track editing | 4–8 layer clip trigger matrix with keyboard shortcuts, column launch, and instant deck switching |
 | **Mixing & Compositing** | Multi-track compositing, 84+ transitions, 111+ video effects, keying, motion stabilization | Hardware-style **A/B crossfader**, per-layer blend modes, live **ChromaKey** & **LumaKey** |
 | **Timing & Reactivity** | Frame-accurate timecode, time remapping, optical/keyframe curves | **BPM tap-tempo**, beat-quantized clip triggers, and real-time **audio-reactive modulation** |
 | **Color & Shaders** | Lumetri 3-way color wheels, RGB/luma curves, HSL Secondary, `.cube`/`.3dl` LUTs, `/color-look`, live scopes | Live Augmentation FX rack (RGB Split/Glitch, CRT/VHS Scanlines, Kaleidoscope, Pixelate, Strobe, Edge Glow) & **Vidvox ISF (`.fs`)** shader metadata |
 | **Audio & Mastering** | Essential Sound, 55+ audio effects, **Moan `SXST` v1** stem round-trip, Voice Cleanup (20% dry mix), `-14 LUFS` normalizer, 3–30 band EQs | Real-time audio FFT/envelope analysis driving layer opacity, shader uniforms, and strobe triggers |
 | **Spatial Output** | Broadcast & web mastering (H.264, AV1, WebM VP9/Opus) + NLE interchange | **4-corner projection mapping warp** for live stages, LED walls, and architectural surfaces |
-| **Automation & AI** | Transcript-based editing (Remove Restarts, Fix Word) & **Scarlet `/skills`** slash commands | Macro triggers, deck presets, and instant scene-column launches |
+| **Automation & AI** | Transcript Polish (Remove Restarts, Fix Word) & **Splicy Smart Actions** (`/skills`) | Macro triggers, deck presets, and instant scene-column launches |
 
 ---
 
@@ -63,11 +63,11 @@ Splicy's NLE workspace is built for speed and precision on long-form edits, docu
 - **84+ transitions** and **111+ video effects**, including transforms, motion stabilization, time remapping, and matte keying.
 - **Zero-latency UI** rendered via `egui` / `sex-egui` with deterministic frame evaluation.
 
-### 2. 📝 Transcript Editing & Scarlet `/skills`
-Edit video like a document — powered by integrated speech alignment and Scarlet-inspired slash commands:
+### 2. 📝 Transcript Polish & Splicy Smart Actions
+Edit video like a document — powered by integrated speech alignment and native Splicy Studio slash commands:
 - **Remove Restarts** — automatically detects and trims false starts, stumbles, and repeated takes directly from the transcript (`core/crates/edit/src/transcript/restarts.rs`).
 - **Fix Word in Transcript** — correct misrecognized words and keep captions and timeline cuts in sync (`core/crates/edit/src/transcript/fix.rs`).
-- **Scarlet `/skills` Slash Commands** — invoke structured editing, cleanup, and look-building workflows directly from the command palette (such as `/color-look` for natural-language grade synthesis).
+- **Splicy Smart Actions (`/skills`)** — invoke structured Voice Cleanup, Even Levels, Brand Styles, and look-building workflows directly from the command palette (such as `/color-look` for natural-language grade synthesis).
 
 ### 3. 🎨 Color Grading & Broadcast Video Scopes
 A complete finishing suite built directly into the editor:

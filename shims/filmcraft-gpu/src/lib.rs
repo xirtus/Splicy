@@ -10,10 +10,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod hap;
+pub mod isf_compiler;
 #[cfg(not(target_os = "hermit"))]
 pub mod pool;
 pub mod sdf;
 pub mod sexos_gpu;
+pub mod shader_graph;
 #[cfg(not(target_os = "hermit"))]
 pub mod wgpu_backend;
 
@@ -274,6 +277,11 @@ impl GpuEngine {
 
     pub fn is_hardware_gpu(&self) -> bool {
         self.info.available
+    }
+
+    #[cfg(not(target_os = "hermit"))]
+    pub(crate) fn wgpu(&self) -> Option<&wgpu_backend::WgpuEngine> {
+        self.wgpu.as_ref()
     }
 
     /// Number of persistent VRAM buffer pool hits (zero-allocation buffer reuses).
@@ -904,10 +912,18 @@ pub struct GpuCompositor {
     pub gpu_adjustments: u64,
     pub cpu_adjustments: u64,
     pub uploaded_bytes: u64,
+    #[cfg(not(target_os = "hermit"))]
+    effect_graph_cache: std::sync::Mutex<std::collections::HashMap<u64, wgpu::ComputePipeline>>,
 }
 
 impl GpuCompositor {
     pub fn new(_device: &eframe_wgpu::Device, _queue: &eframe_wgpu::Queue) -> Self {
+        Self::probe()
+    }
+
+    /// Probe the host GPU and construct a standalone [`GpuCompositor`] with an empty
+    /// effect-graph pipeline cache.
+    pub fn probe() -> Self {
         Self {
             engine: GpuEngine::probe(),
             gpu_transitions: 0,
@@ -915,6 +931,8 @@ impl GpuCompositor {
             gpu_adjustments: 0,
             cpu_adjustments: 0,
             uploaded_bytes: 0,
+            #[cfg(not(target_os = "hermit"))]
+            effect_graph_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -936,6 +954,109 @@ impl GpuCompositor {
             self.uploaded_bytes = self.uploaded_bytes.saturating_add(p.bytes() as u64);
         }
         unreachable!("use GpuEngine::run for offscreen WGSL compositing ({} px plan)", plan.max_side())
+    }
+
+    /// Execute a runtime-compiled ISF WGSL shader into an RGBA8 output buffer on the hardware GPU.
+    pub fn render_isf_shader(
+        &self,
+        compiled: &isf_compiler::CompiledIsfWgsl,
+        input_rgba: Option<&[u8]>,
+        width: u32,
+        height: u32,
+        time: f32,
+        params: &[(String, isf_compiler::IsfParamValue)],
+    ) -> Result<Vec<u8>, String> {
+        #[cfg(not(target_os = "hermit"))]
+        {
+            let wgpu_engine = self
+                .engine
+                .wgpu()
+                .ok_or_else(|| "no hardware wgpu adapter available for ISF shader".to_string())?;
+            isf_compiler::render_isf_wgpu(
+                wgpu_engine.device(),
+                wgpu_engine.queue(),
+                compiled,
+                input_rgba,
+                width,
+                height,
+                time,
+                params,
+            )
+        }
+        #[cfg(target_os = "hermit")]
+        {
+            let _ = (compiled, input_rgba, width, height, time, params);
+            Err("ISF GPU compilation requires desktop wgpu backend".into())
+        }
+    }
+
+    /// Compile (on cache miss) and execute a fused single-shader [`shader_graph::EffectGraph`]
+    /// on the hardware GPU with zero intermediate VRAM ping-pong passes.
+    pub fn execute_effect_graph(
+        &self,
+        src_rgba: &[u8],
+        width: u32,
+        height: u32,
+        time: f32,
+        graph: &shader_graph::EffectGraph,
+    ) -> Result<Vec<u8>, String> {
+        #[cfg(not(target_os = "hermit"))]
+        {
+            let wgpu_engine = self
+                .engine
+                .wgpu()
+                .ok_or_else(|| "no hardware wgpu adapter available for effect graph".to_string())?;
+            shader_graph::execute_effect_graph_wgpu(
+                wgpu_engine.device(),
+                wgpu_engine.queue(),
+                &self.effect_graph_cache,
+                src_rgba,
+                width,
+                height,
+                time,
+                graph,
+            )
+        }
+        #[cfg(target_os = "hermit")]
+        {
+            let _ = (src_rgba, width, height, time, graph);
+            Err("effect graph GPU execution requires desktop wgpu backend".into())
+        }
+    }
+
+    /// Number of compiled fused effect-graph pipelines currently cached by topology hash.
+    pub fn effect_graph_cache_len(&self) -> usize {
+        #[cfg(not(target_os = "hermit"))]
+        {
+            self.effect_graph_cache.lock().map(|g| g.len()).unwrap_or(0)
+        }
+        #[cfg(target_os = "hermit")]
+        {
+            0
+        }
+    }
+
+    /// Parse a HAP / HAP Alpha / HAP Q frame (Raw or Snappy), upload its BC1/BC3 texture
+    /// blocks directly to the GPU when `TEXTURE_COMPRESSION_BC` is supported (falling back
+    /// to pure-Rust block decoding otherwise), and return RGBA8 pixels.
+    pub fn upload_hap_frame_to_rgba(
+        &self,
+        hap_bytes: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        let frame = hap::parse_hap_frame(hap_bytes)?;
+        #[cfg(not(target_os = "hermit"))]
+        if let Some(wgpu_engine) = self.engine.wgpu() {
+            return hap::upload_hap_frame_wgpu(
+                wgpu_engine.device(),
+                wgpu_engine.queue(),
+                &frame,
+                width,
+                height,
+            );
+        }
+        hap::decode_hap_frame_cpu(&frame, width, height)
     }
 }
 

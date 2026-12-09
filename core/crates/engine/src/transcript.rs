@@ -378,7 +378,7 @@ fn rename_speaker(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Correct a word or phrase across the project's transcripts (or one item's), keeping word times
-/// (after Scarlet): "it's Splicy, not Splicey" is fixed once and every caption, search and clean-up
+/// (Splicy Studio Transcript Polish): "it's Splicy, not Splicey" is fixed once and every caption, search and clean-up
 /// pass reads the fixed words.
 fn fix_word(s: &mut Session, p: &Value) -> Result<Value> {
     let find = str_p(p, "find").map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| bad("transcript.fixWord", "`find` is required"))?.to_string();
@@ -439,7 +439,7 @@ fn remove_fillers(s: &mut Session, p: &Value) -> Result<Value> {
     remove_ranges(s, "Remove Filler Words", ranges)
 }
 
-/// Phrases said twice within a moment (restarts and retakes, after Scarlet), for review: each
+/// Phrases said twice within a moment (restarts and retakes), for review: each
 /// with its first saying's words (`from`..=`to`, everything before the second saying) and the
 /// second saying's first word (`next`).
 fn find_restarts(s: &mut Session, _: &Value) -> Result<Value> {

@@ -12,7 +12,7 @@
 //!
 //! Text edits turn word ranges into timeline ranges ([`word_range`]) snapped outward to frames, then
 //! reuse the ordinary [`crate::extract`] / [`crate::lift`] edits. Pause and filler-word removal
-//! ([`find_pauses`], [`find_fillers`]) and restarts ([`find_restarts`], adapted from Scarlet) produce many ranges that [`ripple_delete_ranges`] removes in
+//! ([`find_pauses`], [`find_fillers`]) and restarts ([`find_restarts`]) produce many ranges that [`ripple_delete_ranges`] removes in
 //! one pass, right to left. Captions come from [`caption_blocks`].
 
 use std::collections::BTreeMap;

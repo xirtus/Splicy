@@ -332,7 +332,7 @@ pub(super) fn defs() -> Vec<EffectDef> {
         audio("graphic_eq_30", "Graphic Equalizer (30 Bands)", A_FILTER, geq(&GEQ30_LABELS)),
         audio(
             "voice_cleanup",
-            "Voice Cleanup (Scarlet / Moan)",
+            "Voice Cleanup",
             A_NOISE,
             vec![
                 ch("mode", "Noise Engine", &["Perceptual ERB (RNNoise-style)", "Spectral Gate"], 0),

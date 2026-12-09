@@ -585,7 +585,7 @@ impl PerceptualErbSuppressor {
 
 // ---------------------------------------------------------------------------------------------
 
-/// Unified one-click voice cleanup chain (Scarlet `/clean-up-audio` + Moan `VoiceCleanupChain`):
+/// Unified one-click voice cleanup chain (Splicy Studio `/clean-up-audio` + Moan `VoiceCleanupChain`):
 /// rumble high-pass, optional 50/60 Hz mains hum removal, selectable noise suppressor
 /// (22-band Perceptual ERB RNNoise-style engine or STFT Spectral Gate), voice clarity shaping
 /// (de-mud + presence), and latency-compensated dry/wet blending that keeps a portion of the

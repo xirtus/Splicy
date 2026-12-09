@@ -108,6 +108,14 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             set_audio_levels,
         ),
         spec(
+            "vj.feedAudioPcm",
+            "Analyze Live Audio PCM & Drive Modulation Bus",
+            &["VJ", "Modulation"],
+            r#"{"samples":[n,...],"sampleRate":n=48000,"timeSec":n=0,"applyModulation":bool=true}"#,
+            always,
+            feed_audio_pcm,
+        ),
+        spec(
             "vj.setFractal",
             "Configure 3D SDF Fractal Generator",
             &["VJ", "Fractals"],
@@ -163,7 +171,42 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             always,
             tick_lfo,
         ),
+        spec(
+            "vj.setTransport",
+            "Configure VJ Clip Transport",
+            &["VJ", "Transport"],
+            r#"{"layer":n,"playMode":"forward"|"reverse"|"pingPong"|"scratch"?,"speed":n?,"loopIn":n?,"loopOut":n?,"position":n?,"beatQuantize":bool?}"#,
+            always,
+            set_transport,
+        ),
+        spec(
+            "vj.scratch",
+            "Scratch VJ Clip Position",
+            &["VJ", "Transport"],
+            r#"{"layer":n,"position":n?,"delta":n?}"#,
+            always,
+            scratch,
+        ),
+        spec(
+            "vj.setLoop",
+            "Set VJ Clip Loop Region",
+            &["VJ", "Transport"],
+            r#"{"layer":n,"loopIn":n?,"loopOut":n?,"beatQuantize":bool?}"#,
+            always,
+            set_loop,
+        ),
+        spec(
+            "vj.advanceTransport",
+            "Advance VJ Clip Transport",
+            &["VJ", "Transport"],
+            r#"{"layer":n?,"dtSecs":n,"clipDurationSecs":n=10}"#,
+            always,
+            advance_transport,
+        ),
     ]
+    .into_iter()
+    .chain(crate::modulation::commands())
+    .collect()
 }
 
 // ------------------------------------------------------------------------------------- data model
@@ -349,6 +392,109 @@ impl Default for VjClipSlot {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ClipPlayMode {
+    #[default]
+    Forward,
+    Reverse,
+    PingPong,
+    Scratch,
+}
+
+impl ClipPlayMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+            "forward" | "fwd" => Some(Self::Forward),
+            "reverse" | "rev" | "backward" => Some(Self::Reverse),
+            "pingpong" | "bounce" | "palindrome" => Some(Self::PingPong),
+            "scratch" | "hold" | "scrub" => Some(Self::Scratch),
+            _ => None,
+        }
+    }
+}
+
+/// Live clip scratch & loop transport state (`veejay`-style).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClipTransport {
+    pub play_mode: ClipPlayMode,
+    pub speed: f32,
+    pub loop_in: f64,
+    pub loop_out: f64,
+    pub position: f64,
+    pub beat_quantize: bool,
+    pub ping_pong_dir: i8,
+}
+
+impl Default for ClipTransport {
+    fn default() -> Self {
+        Self {
+            play_mode: ClipPlayMode::Forward,
+            speed: 1.0,
+            loop_in: 0.0,
+            loop_out: 1.0,
+            position: 0.0,
+            beat_quantize: false,
+            ping_pong_dir: 1,
+        }
+    }
+}
+
+impl ClipTransport {
+    /// Advance normalized clip playback `position` (`0.0..=1.0`) by `dt_secs` over a clip of
+    /// `clip_duration_secs`, handling Forward wrap, Reverse wrap, PingPong bounce, and Scratch hold.
+    pub fn advance(&mut self, dt_secs: f64, clip_duration_secs: f64) {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 || !clip_duration_secs.is_finite() || clip_duration_secs <= 0.0 {
+            return;
+        }
+        let a = if self.loop_in.is_finite() { self.loop_in.clamp(0.0, 1.0) } else { 0.0 };
+        let b = if self.loop_out.is_finite() { self.loop_out.clamp(0.0, 1.0) } else { 1.0 };
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        let span = hi - lo;
+
+        if matches!(self.play_mode, ClipPlayMode::Scratch) {
+            self.position = if self.position.is_finite() { self.position.clamp(0.0, 1.0) } else { lo };
+            return;
+        }
+
+        if span <= 1e-9 {
+            self.position = lo;
+            return;
+        }
+
+        let speed = if self.speed.is_finite() { self.speed as f64 } else { 1.0 };
+        let delta = (dt_secs * speed) / clip_duration_secs;
+        let cur = if self.position.is_finite() { self.position } else { lo };
+
+        match self.play_mode {
+            ClipPlayMode::Forward => {
+                let rel = (cur - lo + delta).rem_euclid(span);
+                self.position = (lo + rel).clamp(lo, hi);
+            }
+            ClipPlayMode::Reverse => {
+                let rel = (cur - lo - delta).rem_euclid(span);
+                self.position = (lo + rel).clamp(lo, hi);
+            }
+            ClipPlayMode::PingPong => {
+                let dir = if self.ping_pong_dir >= 0 { 1i8 } else { -1i8 };
+                let clamped = cur.clamp(lo, hi);
+                let cycle = 2.0 * span;
+                let u = if dir > 0 { clamped - lo } else { cycle - (clamped - lo) };
+                let u_next = (u + delta).rem_euclid(cycle);
+                if u_next < span {
+                    self.position = (lo + u_next).clamp(lo, hi);
+                    self.ping_pong_dir = 1;
+                } else {
+                    self.position = (lo + (cycle - u_next)).clamp(lo, hi);
+                    self.ping_pong_dir = -1;
+                }
+            }
+            ClipPlayMode::Scratch => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VjLayer {
@@ -365,6 +511,8 @@ pub struct VjLayer {
     pub warp: VjQuadWarp,
     pub fx: Vec<VjEffectSlot>,
     pub clips: Vec<Option<VjClipSlot>>,
+    #[serde(default)]
+    pub transport: ClipTransport,
 }
 
 impl Default for VjLayer {
@@ -392,6 +540,7 @@ impl VjLayer {
             warp: VjQuadWarp::default(),
             fx: Vec::new(),
             clips: vec![None; cols],
+            transport: ClipTransport::default(),
         }
     }
 
@@ -412,10 +561,15 @@ impl VjLayer {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VjAudioLevels {
+    pub sub_bass: f32,
     pub bass: f32,
+    pub low_mid: f32,
     pub mid: f32,
+    pub high_mid: f32,
     pub high: f32,
     pub rms: f32,
+    pub flux: f32,
+    pub centroid: f32,
     pub beat_pulse: f32,
 }
 
@@ -655,6 +809,72 @@ impl Default for VjDeck {
 }
 
 impl VjDeck {
+    /// Update live FFT audio features on `self.audio_levels` so both VJ audio-reactive shaders
+    /// and [`crate::modulation::ModContext`] stay in sync.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_audio_features(
+        &mut self,
+        sub_bass: f32,
+        bass: f32,
+        mid: f32,
+        high: f32,
+        flux: f32,
+        centroid: f32,
+        beat_pulse: f32,
+        rms: f32,
+    ) {
+        let clamp01 = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let sub_bass = clamp01(sub_bass);
+        let bass = clamp01(bass);
+        let mid = clamp01(mid);
+        let high = clamp01(high);
+        let flux = clamp01(flux);
+        let centroid = clamp01(centroid);
+        let beat_pulse = clamp01(beat_pulse);
+        let rms = clamp01(rms);
+        self.audio_levels = VjAudioLevels {
+            sub_bass,
+            bass,
+            low_mid: ((bass + mid) * 0.5).clamp(0.0, 1.0),
+            mid,
+            high_mid: ((mid + high) * 0.5).clamp(0.0, 1.0),
+            high,
+            rms,
+            flux,
+            centroid,
+            beat_pulse,
+        };
+    }
+
+    /// Export the 10-band audio feature vector in [`crate::modulation::ModAudioBand`] order.
+    pub fn to_mod_audio_bands(&self) -> [f32; crate::modulation::MOD_AUDIO_BAND_COUNT] {
+        let a = &self.audio_levels;
+        [
+            a.sub_bass,
+            a.bass,
+            a.low_mid,
+            a.mid,
+            a.high_mid,
+            a.high,
+            a.rms,
+            a.flux,
+            a.centroid,
+            a.beat_pulse,
+        ]
+    }
+
+    /// Build a [`crate::modulation::ModContext`] populated from this deck's LFOs and audio bands.
+    pub fn to_mod_context(&self, time_sec: f64) -> crate::modulation::ModContext {
+        let mut ctx = crate::modulation::ModContext {
+            audio_bands: self.to_mod_audio_bands(),
+            ..Default::default()
+        };
+        for (i, lfo) in self.lfos.iter().take(crate::modulation::MOD_LFO_COUNT).enumerate() {
+            ctx.lfo_values[i] = lfo.evaluate(time_sec, self.bpm);
+        }
+        ctx
+    }
+
     pub fn default_effect(kind: &str) -> VjEffectSlot {
         let mut params = BTreeMap::new();
         let name = match kind {
@@ -1047,17 +1267,32 @@ fn tap_tempo(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn set_audio_levels(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(v) = f64_p(p, "subBass") {
+        s.vj.audio_levels.sub_bass = (v as f32).clamp(0.0, 1.0);
+    }
     if let Some(v) = f64_p(p, "bass") {
         s.vj.audio_levels.bass = (v as f32).clamp(0.0, 1.0);
     }
+    if let Some(v) = f64_p(p, "lowMid") {
+        s.vj.audio_levels.low_mid = (v as f32).clamp(0.0, 1.0);
+    }
     if let Some(v) = f64_p(p, "mid") {
         s.vj.audio_levels.mid = (v as f32).clamp(0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "highMid") {
+        s.vj.audio_levels.high_mid = (v as f32).clamp(0.0, 1.0);
     }
     if let Some(v) = f64_p(p, "high") {
         s.vj.audio_levels.high = (v as f32).clamp(0.0, 1.0);
     }
     if let Some(v) = f64_p(p, "rms") {
         s.vj.audio_levels.rms = (v as f32).clamp(0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "flux") {
+        s.vj.audio_levels.flux = (v as f32).clamp(0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "centroid") {
+        s.vj.audio_levels.centroid = (v as f32).clamp(0.0, 1.0);
     }
     if let Some(v) = f64_p(p, "beatPulse") {
         s.vj.audio_levels.beat_pulse = (v as f32).clamp(0.0, 1.0);
@@ -1376,4 +1611,206 @@ fn tick_lfo(s: &mut Session, p: &Value) -> Result<Value> {
         applied.push(json!({"index": idx, "target": lfo.target, "value": val}));
     }
     Ok(json!({"timeSec": time_sec, "applied": applied}))
+}
+
+fn set_transport(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "vj.setTransport";
+    let li = u64_p(p, "layer").ok_or_else(|| bad(CMD, "need `layer`"))? as usize;
+    let layer = s.vj.layers.get_mut(li).ok_or_else(|| bad(CMD, format!("invalid layer {li}")))?;
+    if let Some(mode_s) = str_p(p, "playMode") {
+        layer.transport.play_mode = ClipPlayMode::parse(mode_s)
+            .ok_or_else(|| bad(CMD, format!("unknown playMode `{mode_s}` (use forward|reverse|pingPong|scratch)")))?;
+    }
+    if let Some(sp) = f64_p(p, "speed") {
+        layer.transport.speed = (sp as f32).clamp(-16.0, 16.0);
+    }
+    if let Some(lo) = f64_p(p, "loopIn") {
+        layer.transport.loop_in = lo.clamp(0.0, 1.0);
+    }
+    if let Some(hi) = f64_p(p, "loopOut") {
+        layer.transport.loop_out = hi.clamp(0.0, 1.0);
+    }
+    if layer.transport.loop_in > layer.transport.loop_out {
+        std::mem::swap(&mut layer.transport.loop_in, &mut layer.transport.loop_out);
+    }
+    if let Some(pos) = f64_p(p, "position") {
+        layer.transport.position = pos.clamp(0.0, 1.0);
+    }
+    if let Some(bq) = bool_p(p, "beatQuantize") {
+        layer.transport.beat_quantize = bq;
+    }
+    Ok(json!({"layer": li, "transport": layer.transport}))
+}
+
+fn scratch(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "vj.scratch";
+    let li = u64_p(p, "layer").ok_or_else(|| bad(CMD, "need `layer`"))? as usize;
+    let layer = s.vj.layers.get_mut(li).ok_or_else(|| bad(CMD, format!("invalid layer {li}")))?;
+    layer.transport.play_mode = ClipPlayMode::Scratch;
+    if let Some(pos) = f64_p(p, "position") {
+        layer.transport.position = pos.clamp(0.0, 1.0);
+    } else if let Some(delta) = f64_p(p, "delta") {
+        layer.transport.position = (layer.transport.position + delta).clamp(0.0, 1.0);
+    } else {
+        return Err(bad(CMD, "need `position` or `delta`"));
+    }
+    Ok(json!({"layer": li, "position": layer.transport.position, "transport": layer.transport}))
+}
+
+fn set_loop(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "vj.setLoop";
+    let li = u64_p(p, "layer").ok_or_else(|| bad(CMD, "need `layer`"))? as usize;
+    let layer = s.vj.layers.get_mut(li).ok_or_else(|| bad(CMD, format!("invalid layer {li}")))?;
+    if let Some(lo) = f64_p(p, "loopIn") {
+        layer.transport.loop_in = lo.clamp(0.0, 1.0);
+    }
+    if let Some(hi) = f64_p(p, "loopOut") {
+        layer.transport.loop_out = hi.clamp(0.0, 1.0);
+    }
+    if layer.transport.loop_in > layer.transport.loop_out {
+        std::mem::swap(&mut layer.transport.loop_in, &mut layer.transport.loop_out);
+    }
+    layer.transport.position = layer.transport.position.clamp(layer.transport.loop_in, layer.transport.loop_out);
+    if let Some(bq) = bool_p(p, "beatQuantize") {
+        layer.transport.beat_quantize = bq;
+    }
+    Ok(json!({
+        "layer": li,
+        "loopIn": layer.transport.loop_in,
+        "loopOut": layer.transport.loop_out,
+        "transport": layer.transport,
+    }))
+}
+
+fn advance_transport(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "vj.advanceTransport";
+    let dt_secs = f64_p(p, "dtSecs").ok_or_else(|| bad(CMD, "need `dtSecs`"))?;
+    let clip_duration_secs = f64_p(p, "clipDurationSecs").unwrap_or(10.0);
+    if clip_duration_secs <= 0.0 || !clip_duration_secs.is_finite() {
+        return Err(bad(CMD, "`clipDurationSecs` must be > 0"));
+    }
+    if let Some(li) = u64_p(p, "layer") {
+        let li = li as usize;
+        let layer = s.vj.layers.get_mut(li).ok_or_else(|| bad(CMD, format!("invalid layer {li}")))?;
+        layer.transport.advance(dt_secs, clip_duration_secs);
+        Ok(json!({"layer": li, "position": layer.transport.position, "transport": layer.transport}))
+    } else {
+        let mut positions = Vec::with_capacity(s.vj.layers.len());
+        for layer in &mut s.vj.layers {
+            layer.transport.advance(dt_secs, clip_duration_secs);
+            positions.push(layer.transport.position);
+        }
+        Ok(json!({"positions": positions}))
+    }
+}
+
+fn feed_audio_pcm(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "vj.feedAudioPcm";
+    let arr = p
+        .get("samples")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad(CMD, "need `samples` array of f32 PCM samples"))?;
+    let mut pcm = Vec::with_capacity(arr.len());
+    for v in arr {
+        let f = v.as_f64().ok_or_else(|| bad(CMD, "all `samples` entries must be numbers"))?;
+        pcm.push(f as f32);
+    }
+    let sample_rate = u64_p(p, "sampleRate").unwrap_or(48_000).clamp(8_000, 192_000) as u32;
+    let time_sec = f64_p(p, "timeSec").unwrap_or(0.0);
+    let apply_mod = bool_p(p, "applyModulation").unwrap_or(true);
+
+    let mut analyzer = filmcraft_audio_dsp::analyzer::LiveAudioAnalyzer::new(sample_rate);
+    let feat = analyzer.process_mono(&pcm);
+    s.vj.update_audio_features(
+        feat.sub_bass,
+        feat.bass,
+        feat.mid,
+        feat.high,
+        feat.spectral_flux,
+        feat.spectral_centroid,
+        feat.beat_pulse,
+        feat.rms,
+    );
+    s.vj.audio_levels.low_mid = feat.low_mid;
+    s.vj.audio_levels.high_mid = feat.high_mid;
+
+    let modulated = if apply_mod {
+        let mut ctx = s.vj.to_mod_context(time_sec);
+        ctx.macros = s.modulation.macros;
+        ctx.midi_cc = s.modulation.midi_cc.clone();
+        ctx.osc_values = s.modulation.osc_values.clone();
+        let out = s.modulation.evaluate(&ctx);
+        crate::modulation::apply_to_vj(&mut s.vj, &out);
+        out
+    } else {
+        BTreeMap::new()
+    };
+
+    Ok(json!({
+        "audioLevels": s.vj.audio_levels,
+        "spectralFlatness": feat.spectral_flatness,
+        "onsetDetected": feat.onset_detected,
+        "estimatedBpm": feat.estimated_bpm,
+        "modulated": modulated,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_transport_forward_reverse_pingpong_and_scratch() {
+        // Forward wrap within [0.2, 0.8]
+        let mut t = ClipTransport {
+            play_mode: ClipPlayMode::Forward,
+            speed: 1.0,
+            loop_in: 0.2,
+            loop_out: 0.8,
+            position: 0.7,
+            beat_quantize: false,
+            ping_pong_dir: 1,
+        };
+        t.advance(2.0, 10.0); // +0.2 -> 0.9 wraps to 0.3
+        assert!((t.position - 0.3).abs() < 1e-6);
+
+        // Reverse wrap within [0.2, 0.8]
+        t.play_mode = ClipPlayMode::Reverse;
+        t.position = 0.25;
+        t.advance(1.0, 10.0); // -0.1 -> 0.15 wraps to 0.75
+        assert!((t.position - 0.75).abs() < 1e-6);
+
+        // PingPong bounce
+        t.play_mode = ClipPlayMode::PingPong;
+        t.loop_in = 0.0;
+        t.loop_out = 1.0;
+        t.position = 0.8;
+        t.ping_pong_dir = 1;
+        t.advance(5.0, 10.0); // +0.5 -> hits 1.0, bounces to 0.7 moving -1
+        assert!((t.position - 0.7).abs() < 1e-6);
+        assert_eq!(t.ping_pong_dir, -1);
+        t.advance(9.0, 10.0); // -0.9 -> hits 0.0, bounces to 0.2 moving +1
+        assert!((t.position - 0.2).abs() < 1e-6);
+        assert_eq!(t.ping_pong_dir, 1);
+
+        // Scratch hold
+        t.play_mode = ClipPlayMode::Scratch;
+        t.position = 0.42;
+        t.advance(3.0, 10.0);
+        assert!((t.position - 0.42).abs() < 1e-6);
+    }
+
+    #[test]
+    fn update_audio_features_drives_levels_and_mod_context() {
+        let mut deck = VjDeck::default();
+        deck.update_audio_features(0.9, 0.8, 0.4, 0.2, 0.6, 0.5, 1.0, 0.7);
+        assert!((deck.audio_levels.sub_bass - 0.9).abs() < 1e-6);
+        assert!((deck.audio_levels.bass - 0.8).abs() < 1e-6);
+        assert!((deck.audio_levels.low_mid - 0.6).abs() < 1e-6);
+        assert!((deck.audio_levels.high_mid - 0.3).abs() < 1e-6);
+        let ctx = deck.to_mod_context(0.0);
+        assert!((ctx.sample(&crate::modulation::ModSource::AudioBand { band: crate::modulation::ModAudioBand::SubBass }) - 0.9).abs() < 1e-6);
+        assert!((ctx.sample(&crate::modulation::ModSource::AudioBand { band: crate::modulation::ModAudioBand::Flux }) - 0.6).abs() < 1e-6);
+        assert!((ctx.sample(&crate::modulation::ModSource::AudioBand { band: crate::modulation::ModAudioBand::BeatPulse }) - 1.0).abs() < 1e-6);
+    }
 }

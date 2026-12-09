@@ -160,25 +160,27 @@ fn edit(ui: &mut egui::Ui, cx: &mut Ctx, rect: Rect, items: &[TrackItem], preset
         ui.set_max_width(ui.available_width() - 10.0);
         ui.label(egui::RichText::new(&title).font(Tokens::semibold(14.0)).color(t.text));
         ui.add_space(6.0);
-        // Quick one-click Scarlet / Moan audio skills
+        // Quick one-click Splicy Smart Actions & Moan audio cleanup
+        ui.label(egui::RichText::new(tl!("Smart Actions")).color(t.text_dim).size(11.5));
+        ui.add_space(3.0);
         let quick_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
         let (row1, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
         let r_clean = Rect::from_min_size(row1.min, vec2(quick_w, 24.0));
         let r_even = Rect::from_min_size(pos2(row1.min.x + quick_w + 6.0, row1.min.y), vec2(quick_w, 24.0));
-        if button(ui, cx, r_clean, "Clean Up Audio", "essentialSound.quick.cleanUpAudio") {
+        if button(ui, cx, r_clean, tl!("Clean Up Audio"), "essentialSound.quick.cleanUpAudio") {
             cx.run("skills.cleanUpAudio", json!({}));
         }
-        if button(ui, cx, r_even, "Even Levels (-14)", "essentialSound.quick.evenLevels") {
+        if button(ui, cx, r_even, tl!("Even Levels (-14)"), "essentialSound.quick.evenLevels") {
             cx.run("skills.evenLevels", json!({"platform": "youtube"}));
         }
         ui.add_space(4.0);
         let (row2, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
         let r_duck = Rect::from_min_size(row2.min, vec2(quick_w, 24.0));
         let r_moan = Rect::from_min_size(pos2(row2.min.x + quick_w + 6.0, row2.min.y), vec2(quick_w, 24.0));
-        if button(ui, cx, r_duck, "Duck Music", "essentialSound.quick.duckMusic") {
+        if button(ui, cx, r_duck, tl!("Duck Music"), "essentialSound.quick.duckMusic") {
             cx.actions.push(("skills.duckMusic".to_string(), json!({})));
         }
-        if button(ui, cx, r_moan, "Moan Voice Clean", "essentialSound.quick.moanVoice") {
+        if button(ui, cx, r_moan, tl!("Moan Voice Clean"), "essentialSound.quick.moanVoice") {
             cx.run("moan.voiceCleanup", json!({"preset": "podcast_clean"}));
         }
         ui.add_space(8.0);

@@ -1,4 +1,4 @@
-//! Scarlet-style high-level editing skills (`skills.*`) and `/command` dispatcher.
+//! Splicy Studio Smart Actions (`skills.*`) and `/command` dispatcher.
 //!
 //! Every skill maps to non-destructive, undoable edits on the active sequence using Splicy's
 //! native DSP, colour, multicam, and timeline engines:
@@ -1038,7 +1038,7 @@ mod tests {
     use crate::demo;
 
     #[test]
-    fn scarlet_skills_clean_up_even_levels_look_transitions_shorts_lipsync() {
+    fn smart_actions_clean_up_even_levels_look_transitions_shorts_lipsync() {
         let mut s = Session::default();
         let (proj, seq_id) = demo::demo_project(&s.media);
         s.project = std::sync::Arc::new(proj);

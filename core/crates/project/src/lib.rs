@@ -120,12 +120,12 @@ pub struct Project {
     /// instructions for whoever opens it next, frame numbers and the like. Schema v15.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
-    /// Reusable Brand Styles (Scarlet): colour look, transition, audio cleanup & loudness presets.
+    /// Reusable Brand Styles (Splicy Studio): colour look, transition, audio cleanup & loudness presets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub brand_styles: Vec<BrandStyle>,
 }
 
-/// Reusable Brand Style bundle (Scarlet): combines colour look/LUT, transition style,
+/// Reusable Brand Style bundle (Splicy Studio): combines colour look/LUT, transition style,
 /// voice cleanup preset, loudness target, and caption styling so edits stay consistent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]

@@ -36,6 +36,7 @@ pub mod media_watch;
 pub mod midi_osc;
 pub mod mixer;
 pub mod moan;
+pub mod modulation;
 pub mod multicam;
 pub mod narration;
 mod palette;
@@ -602,6 +603,8 @@ pub struct Session {
     pub vj: vj::VjDeck,
     /// Universal MIDI 1.0 & OSC 1.0 controller mappings + Learn state.
     pub control: midi_osc::ControlState,
+    /// Universal Modulation Matrix (LFO / Audio / MIDI CC / OSC / Macro -> any parameter).
+    pub modulation: modulation::ModulationMatrix,
 }
 
 /// An export advanced a batch at a time on the host's thread ([`Session::pump_jobs`]).
@@ -699,6 +702,7 @@ impl Session {
             media_scan: None,
             vj: Default::default(),
             control: Default::default(),
+            modulation: Default::default(),
         }
     }
 

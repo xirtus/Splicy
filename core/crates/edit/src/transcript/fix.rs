@@ -1,6 +1,6 @@
 //! Correct a word or phrase across a transcript, keeping word times.
 //!
-//! Adapted from Scarlet's `transcriptFix.ts` (MIT, github.com/Forward-Future/scarlet). The editor
+//! Splicy Studio Transcript Polish word-fix pass (see `core/ATTRIBUTION.md`). The editor
 //! says "it's Splicy, not Splicey": captions, search and every later pass read the stored
 //! transcript, so the fix goes there once. Matching reads words as transcript search does (case
 //! and punctuation aside); a possessive 's on the last word and the punctuation around the words

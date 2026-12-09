@@ -1,4 +1,4 @@
-//! Natural-language look LUT synthesis (Scarlet `/color-look`) and eyedropper white balance.
+//! Natural-language look LUT synthesis (Splicy Studio `/color-look`) and eyedropper white balance.
 //!
 //! Turns descriptive look prompts ("warmer and softer", "faded film", "teal and orange",
 //! "vintage kodak", "moody noir", "crisp daylight", "golden hour") into both a parametric
