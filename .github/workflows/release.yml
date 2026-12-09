@@ -68,8 +68,9 @@ jobs:
           path: sexos/apps/splicy-studio
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@nightly-2026-07-22
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-07-22
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo registry & build artifacts
@@ -151,8 +152,9 @@ jobs:
           path: sexos/apps/splicy-studio
 
       - name: Install SexOS Rust nightly toolchain
-        uses: dtolnay/rust-toolchain@nightly-2026-07-22
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: nightly-2026-07-22
           components: rust-src
 
       - name: Build SexOS PIE binary (x86_64-sex-std)
