@@ -65,6 +65,7 @@ pub mod streamtube;
 pub mod sync;
 pub mod transcript;
 pub mod trim;
+pub mod variations;
 pub mod vj;
 pub mod vj_skills;
 pub mod voiceover;
@@ -611,6 +612,8 @@ pub struct Session {
     pub modulation: modulation::ModulationMatrix,
     /// StreamTube YouTube/URL import, cache, library sync & VJ pad loader state.
     pub streamtube: streamtube::StreamTubeState,
+    /// Deterministic Variation Explorer cards around the current VJ/fractal/analog-glitch state.
+    pub variations: variations::VariationExplorerState,
 }
 
 /// An export advanced a batch at a time on the host's thread ([`Session::pump_jobs`]).
@@ -711,6 +714,7 @@ impl Session {
             control: Default::default(),
             modulation: Default::default(),
             streamtube: Default::default(),
+            variations: Default::default(),
         }
     }
 

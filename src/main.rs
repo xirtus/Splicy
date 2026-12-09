@@ -80,7 +80,7 @@ fn session() -> Session {
             skip_next = false;
             continue;
         }
-        if a == "--listen" || a == "--connect" {
+        if a == "--listen" || a == "--connect" || a == "--mcp-mode" || a == "--mcp-config" {
             skip_next = true;
             continue;
         }
@@ -223,9 +223,42 @@ fn main() {
 #[cfg(not(target_os = "hermit"))]
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(client) = flag_value(&raw_args, "--mcp-config") {
+        let mode = match flag_value(&raw_args, "--mcp-mode") {
+            Some(raw) => match mcp::McpPermissionMode::parse(&raw) {
+                Some(m) => m,
+                None => {
+                    eprintln!("invalid --mcp-mode `{raw}` (expected: observe, edit, full, full_control)");
+                    std::process::exit(2);
+                }
+            },
+            None => mcp::McpPermissionMode::FullControl,
+        };
+        let connect_addr = flag_value(&raw_args, "--connect");
+        match mcp::mcp_config_snippet(&client, mode, connect_addr.as_deref()) {
+            Ok(snippet) => {
+                println!("{snippet}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    }
     if raw_args.iter().any(|a| a == "--mcp") {
         let connect_addr = flag_value(&raw_args, "--connect");
-        mcp::run_stdio(connect_addr);
+        let mode = match flag_value(&raw_args, "--mcp-mode") {
+            Some(raw) => match mcp::McpPermissionMode::parse(&raw) {
+                Some(m) => m,
+                None => {
+                    eprintln!("invalid --mcp-mode `{raw}` (expected: observe, edit, full, full_control)");
+                    std::process::exit(2);
+                }
+            },
+            None => mcp::McpPermissionMode::FullControl,
+        };
+        mcp::run_stdio(connect_addr, mode);
         return;
     }
     if raw_args.iter().any(|a| a == "--gpu-info") {

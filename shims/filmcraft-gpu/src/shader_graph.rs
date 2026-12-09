@@ -92,6 +92,30 @@ pub enum GraphNode {
         channel_shift: f32,
         seed: f32,
     },
+    /// GLEECH-inspired domain-warped liquid chrome metallic generator.
+    LiquidChrome {
+        scale: f32,
+        speed: f32,
+        mix: f32,
+    },
+    /// GLEECH-inspired animated refractive underwater light caustics generator.
+    Caustics {
+        scale: f32,
+        intensity: f32,
+        mix: f32,
+    },
+    /// GLEECH-inspired holographic scanline, glitch shift & iridescent projection.
+    Hologram {
+        scanlines: f32,
+        shift: f32,
+        mix: f32,
+    },
+    /// GLEECH-inspired Voronoi glass shatter with prismatic RGB dispersion.
+    PrismaticShatter {
+        cells: f32,
+        dispersion: f32,
+        mix: f32,
+    },
 }
 
 impl GraphNode {
@@ -113,6 +137,10 @@ impl GraphNode {
             Self::AnalogEncodeCorruptDecode { .. } => 12,
             Self::PixelSortSpan { .. } => 13,
             Self::AddressScramble { .. } => 14,
+            Self::LiquidChrome { .. } => 15,
+            Self::Caustics { .. } => 16,
+            Self::Hologram { .. } => 17,
+            Self::PrismaticShatter { .. } => 18,
         }
     }
 
@@ -175,6 +203,12 @@ impl GraphNode {
                 [scramble_amount, block_size, xor_mask, stride_skew],
                 [channel_shift, seed, 0.0, 0.0],
             ],
+            Self::LiquidChrome { scale, speed, mix } => [[scale, speed, mix, 0.0], [0.0; 4]],
+            Self::Caustics { scale, intensity, mix } => [[scale, intensity, mix, 0.0], [0.0; 4]],
+            Self::Hologram { scanlines, shift, mix } => [[scanlines, shift, mix, 0.0], [0.0; 4]],
+            Self::PrismaticShatter { cells, dispersion, mix } => {
+                [[cells, dispersion, mix, 0.0], [0.0; 4]]
+            }
         }
     }
 }
@@ -631,6 +665,142 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 "#
                     ));
                 }
+                GraphNode::LiquidChrome { .. } => {
+                    s.push_str(&format!(
+                        r#"
+    // Node {i}: LiquidChrome
+    {{
+        let sc = max(node_params[{p0}u].x, 0.5);
+        let spd = node_params[{p0}u].y;
+        let m = clamp(node_params[{p0}u].z, 0.0, 1.0);
+        if (m > 0.0) {{
+            let t = u.time * spd;
+            let p = uv * sc;
+            let q = vec2<f32>(
+                sin(p.y * 1.7 + t) + cos(p.x * 1.3 - t * 0.7),
+                cos(p.x * 1.9 + t * 0.8) - sin(p.y * 1.5 + t * 0.6),
+            );
+            let w = p + q * 0.45;
+            let gx = cos(w.x * 2.3 + cos(w.y * 2.1 + t)) * 2.3;
+            let gy = -sin(w.y * 2.7 - sin(w.x * 1.9 - t)) * 2.7;
+            let n = normalize(vec3<f32>(gx, gy, 1.25));
+            let light = normalize(vec3<f32>(cos(t * 0.5) * 0.6, sin(t * 0.4) * 0.6, 0.85));
+            let spec = pow(max(dot(n, light), 0.0), 8.0);
+            let env = 0.5 + 0.5 * sin((n.x * 2.5 + n.y * 2.1 + t * 0.35) * 3.14159265);
+            let irid = 0.5 + 0.5 * cos(vec3<f32>(0.0, 2.094, 4.188) + env * 4.0 + n.x * 2.0);
+            let chrome = clamp(vec3<f32>(env * 0.82 + spec * 0.75) * mix(vec3<f32>(0.92, 0.96, 1.0), irid, 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
+            color = vec4<f32>(mix(color.rgb, chrome, m), color.a);
+        }}
+    }}
+"#
+                    ));
+                }
+                GraphNode::Caustics { .. } => {
+                    s.push_str(&format!(
+                        r#"
+    // Node {i}: Caustics
+    {{
+        let sc = max(node_params[{p0}u].x, 0.5);
+        let inten = max(node_params[{p0}u].y, 0.0);
+        let m = clamp(node_params[{p0}u].z, 0.0, 1.0);
+        if (m > 0.0) {{
+            var p = uv * sc * 6.2831853;
+            var acc = 0.0;
+            for (var k: i32 = 0; k < 4; k = k + 1) {{
+                let t_k = u.time * (0.65 + f32(k) * 0.17);
+                p = p + vec2<f32>(
+                    cos(t_k - p.x) + sin(t_k + p.y),
+                    sin(t_k - p.y) + cos(t_k + p.x),
+                ) * 0.45;
+                let wave = vec2<f32>(sin(p.x + t_k), cos(p.y - t_k));
+                acc = acc + 1.0 / (0.18 + length(wave) * 1.65);
+            }}
+            let caus = pow(clamp((acc * 0.25 - 0.55) * 0.65 * inten, 0.0, 1.5), 2.0);
+            let caus_rgb = vec3<f32>(0.12, 0.72, 1.0) * caus + vec3<f32>(0.95, 0.98, 1.0) * (caus * caus * 0.55);
+            let blended = clamp(color.rgb + caus_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+            color = vec4<f32>(mix(color.rgb, blended, m), color.a);
+        }}
+    }}
+"#
+                    ));
+                }
+                GraphNode::Hologram { .. } => {
+                    s.push_str(&format!(
+                        r#"
+    // Node {i}: Hologram
+    {{
+        let scans = max(node_params[{p0}u].x, 1.0);
+        let sh = node_params[{p0}u].y;
+        let m = clamp(node_params[{p0}u].z, 0.0, 1.0);
+        if (m > 0.0) {{
+            let band = u32(max(floor(uv.y * 24.0), 0.0));
+            let t_b = u32(max(floor(u.time * 12.0), 0.0));
+            let jitter = (hash32(band, t_b, 9001u) - 0.5) * sh * 0.06;
+            let uv_h = vec2<f32>(fract(uv.x + jitter), uv.y);
+            let sep = sh * 0.012;
+            let r_h = sample_src(uv_h + vec2<f32>(sep, 0.0), u.width, u.height).r;
+            let g_h = sample_src(uv_h, u.width, u.height).g;
+            let b_h = sample_src(uv_h - vec2<f32>(sep, 0.0), u.width, u.height).b;
+            let sampled_h = vec3<f32>(r_h, g_h, b_h);
+            let y_h = luma709(sampled_h);
+            let sl = 0.65 + 0.35 * sin(uv.y * scans * 6.2831853 - u.time * 6.0);
+            let irid = 0.5 + 0.5 * cos(vec3<f32>(0.0, 2.094, 4.188) + uv.y * 5.0 + u.time * 2.0 + y_h * 3.14159265);
+            let holo = clamp((sampled_h * 0.55 + vec3<f32>(0.15, 0.85, 1.0) * y_h * 0.65 + irid * 0.25) * sl, vec3<f32>(0.0), vec3<f32>(1.0));
+            color = vec4<f32>(mix(color.rgb, holo, m), color.a);
+        }}
+    }}
+"#
+                    ));
+                }
+                GraphNode::PrismaticShatter { .. } => {
+                    s.push_str(&format!(
+                        r#"
+    // Node {i}: PrismaticShatter
+    {{
+        let cell_n = max(node_params[{p0}u].x, 1.0);
+        let disp = node_params[{p0}u].y;
+        let m = clamp(node_params[{p0}u].z, 0.0, 1.0);
+        if (m > 0.0) {{
+            let gv = uv * cell_n;
+            let base_c = vec2<i32>(i32(floor(gv.x)), i32(floor(gv.y)));
+            let frac_c = fract(gv);
+            var d1 = 10.0;
+            var d2 = 10.0;
+            var best_vec = vec2<f32>(0.0, 0.0);
+            for (var oy: i32 = -1; oy <= 1; oy = oy + 1) {{
+                for (var ox: i32 = -1; ox <= 1; ox = ox + 1) {{
+                    let cx = u32(max(base_c.x + ox + 1024, 0));
+                    let cy = u32(max(base_c.y + oy + 1024, 0));
+                    let rx = hash32(cx, cy, 31337u);
+                    let ry = hash32(cx, cy, 65537u);
+                    let fp = vec2<f32>(
+                        0.5 + 0.42 * sin(u.time * 0.9 + rx * 6.2831853),
+                        0.5 + 0.42 * cos(u.time * 0.8 + ry * 6.2831853),
+                    );
+                    let diff = vec2<f32>(f32(ox), f32(oy)) + fp - frac_c;
+                    let dist = length(diff);
+                    if (dist < d1) {{
+                        d2 = d1;
+                        d1 = dist;
+                        best_vec = diff;
+                    }} else if (dist < d2) {{
+                        d2 = dist;
+                    }}
+                }}
+            }}
+            let refract_uv = best_vec * disp * 0.08;
+            let r_p = sample_src(uv + refract_uv * 1.25, u.width, u.height).r;
+            let g_p = sample_src(uv + refract_uv, u.width, u.height).g;
+            let b_p = sample_src(uv + refract_uv * 0.75, u.width, u.height).b;
+            let edge = 1.0 - smoothstep(0.0, 0.08, d2 - d1);
+            let glint = (0.5 + 0.5 * cos(vec3<f32>(0.0, 2.094, 4.188) + (best_vec.x + best_vec.y) * 6.0)) * edge * 0.6;
+            let shattered = clamp(vec3<f32>(r_p, g_p, b_p) + glint, vec3<f32>(0.0), vec3<f32>(1.0));
+            color = vec4<f32>(mix(color.rgb, shattered, m), color.a);
+        }}
+    }}
+"#
+                    ));
+                }
             }
         }
 
@@ -1068,5 +1238,75 @@ mod tests {
             .expect("nodes 10..=14 fused graph must compile and run on hardware GPU");
         assert_eq!(out.len(), src.len());
         assert_ne!(out, src, "nodes 10..=14 must transform the input frame");
+    }
+
+    #[test]
+    fn effect_graph_compiles_and_executes_gleech_procedural_nodes_15_to_18() {
+        let g1 = EffectGraph::with_nodes(vec![
+            GraphNode::LiquidChrome { scale: 4.0, speed: 1.2, mix: 0.75 },
+            GraphNode::Caustics { scale: 3.0, intensity: 1.4, mix: 0.65 },
+            GraphNode::Hologram { scanlines: 32.0, shift: 1.0, mix: 0.6 },
+            GraphNode::PrismaticShatter { cells: 6.0, dispersion: 1.2, mix: 0.8 },
+        ]);
+        let g2 = EffectGraph::with_nodes(vec![
+            GraphNode::LiquidChrome { scale: 8.0, speed: 0.5, mix: 0.5 },
+            GraphNode::Caustics { scale: 5.0, intensity: 0.8, mix: 0.4 },
+            GraphNode::Hologram { scanlines: 16.0, shift: 0.2, mix: 0.5 },
+            GraphNode::PrismaticShatter { cells: 10.0, dispersion: 0.5, mix: 0.5 },
+        ]);
+        assert_eq!(
+            g1.graph_hash(),
+            g2.graph_hash(),
+            "tags 15..=18 must preserve topology hash invariance"
+        );
+        assert_eq!(
+            g1.pack_params().len(),
+            8,
+            "4 GLEECH nodes must pack into 8 vec4<f32>s"
+        );
+        let wgsl = g1.compile_wgsl();
+        assert_eq!(wgsl.matches("@compute @workgroup_size(8, 8, 1)").count(), 1);
+        assert!(wgsl.contains("LiquidChrome"));
+        assert!(wgsl.contains("Caustics"));
+        assert!(wgsl.contains("Hologram"));
+        assert!(wgsl.contains("PrismaticShatter"));
+
+        let comp = GpuCompositor::probe();
+        if !comp.engine.is_hardware_gpu() {
+            return;
+        }
+        let (w, h) = (32u32, 32u32);
+        let mut src = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                src.push(((x * 255) / (w - 1)) as u8);
+                src.push(((y * 255) / (h - 1)) as u8);
+                src.push(110);
+                src.push(255);
+            }
+        }
+
+        // Execute each of the 4 nodes individually on GPU and confirm non-trivial output
+        let singles = [
+            ("LiquidChrome", GraphNode::LiquidChrome { scale: 4.0, speed: 1.0, mix: 1.0 }),
+            ("Caustics", GraphNode::Caustics { scale: 3.0, intensity: 1.5, mix: 1.0 }),
+            ("Hologram", GraphNode::Hologram { scanlines: 24.0, shift: 1.0, mix: 1.0 }),
+            ("PrismaticShatter", GraphNode::PrismaticShatter { cells: 5.0, dispersion: 1.5, mix: 1.0 }),
+        ];
+        for (name, node) in singles {
+            let single_g = EffectGraph::with_nodes(vec![node]);
+            let single_out = comp
+                .execute_effect_graph(&src, w, h, 1.25, &single_g)
+                .unwrap_or_else(|e| panic!("{name} failed on GPU: {e}"));
+            assert_eq!(single_out.len(), src.len(), "{name} output size");
+            assert_ne!(single_out, src, "{name} must visibly transform the frame");
+        }
+
+        // Execute all 4 fused in a single compute pass
+        let fused_out = comp
+            .execute_effect_graph(&src, w, h, 1.25, &g1)
+            .expect("all 4 GLEECH procedural nodes fused must execute on GPU");
+        assert_eq!(fused_out.len(), src.len());
+        assert_ne!(fused_out, src);
     }
 }

@@ -1265,6 +1265,68 @@ fn vj_effects() -> Vec<EffectDef> {
                 fs("seed", "Seed", 777.0, (0.0, 65535.0), (0.0, 65535.0), "", 0),
             ],
         ),
+        video(
+            "jpeg_breakup",
+            "JPEG Breakup",
+            STYLIZE,
+            vec![
+                fs("quality_loss", "Quality Loss", 0.55, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("block_dropout", "Block Dropout", 0.15, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("seed", "Seed", 101.0, (0.0, 65535.0), (0.0, 65535.0), "", 0),
+            ],
+        ),
+        video(
+            "led_matrix",
+            "LED Matrix",
+            STYLIZE,
+            vec![
+                fs("cell_size", "Cell Size", 8.0, (2.0, 64.0), (2.0, 64.0), "px", 0),
+                fs("gap", "Diode Gap", 0.20, (0.0, 0.8), (0.0, 0.8), "", 2),
+                b("subpixel", "RGB Subpixels", true),
+            ],
+        ),
+        video(
+            "glyph_ascii",
+            "Glyph ASCII",
+            STYLIZE,
+            vec![
+                fs("cell_size", "Cell Size", 8.0, (4.0, 64.0), (4.0, 64.0), "px", 0),
+                fs("colorize", "Colorize", 0.50, (0.0, 1.0), (0.0, 1.0), "", 2),
+            ],
+        ),
+        video(
+            "pixel_stretch",
+            "Pixel Stretch",
+            DISTORT,
+            vec![
+                fs("threshold", "Threshold", 0.55, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("stretch_len", "Stretch Length", 48.0, (0.0, 512.0), (0.0, 256.0), "px", 0),
+                b("vertical", "Vertical", false),
+                fs("drag", "Pigment Drag", 0.80, (0.0, 1.0), (0.0, 1.0), "", 2),
+            ],
+        ),
+        video(
+            "ordered_dither",
+            "Ordered Dither",
+            STYLIZE,
+            vec![
+                fs("levels", "Levels", 4.0, (2.0, 64.0), (2.0, 16.0), "", 0),
+                ch("palette_id", "Palette", &["Source Quantized", "GameBoy", "CGA", "Cyberpunk", "Vaporwave"], 0),
+                fs("strength", "Strength", 1.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+            ],
+        ),
+        video(
+            "cross_mosh",
+            "Cross Mosh",
+            DISTORT,
+            vec![
+                fs("block_size", "Block Size", 16.0, (4.0, 128.0), (4.0, 64.0), "px", 0),
+                fs("amount", "Amount", 0.50, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("shift_x", "Shift X", 24.0, (-256.0, 256.0), (-128.0, 128.0), "px", 0),
+                fs("shift_y", "Shift Y", 0.0, (-256.0, 256.0), (-128.0, 128.0), "px", 0),
+                fs("seed", "Seed", 404.0, (0.0, 65535.0), (0.0, 65535.0), "", 0),
+            ],
+        ),
     ]
 }
 
@@ -1421,6 +1483,12 @@ pub(super) fn apply_badges(v: &mut [EffectDef]) {
                 | "pixel_sort"
                 | "address_scramble"
                 | "datamosh"
+                | "jpeg_breakup"
+                | "led_matrix"
+                | "glyph_ascii"
+                | "pixel_stretch"
+                | "ordered_dither"
+                | "cross_mosh"
         ) || folder == "Lights & Glows";
         let yuv = matches!(id, "proc_amp" | "lumetri" | "video_limiter" | "black_white" | "alpha_adjust" | "luma_key" | "track_matte");
         let accel = match e.category.first().copied() {
@@ -1559,6 +1627,12 @@ mod tests {
             "pixel_sort",
             "address_scramble",
             "datamosh",
+            "jpeg_breakup",
+            "led_matrix",
+            "glyph_ascii",
+            "pixel_stretch",
+            "ordered_dither",
+            "cross_mosh",
         ];
         for d in effect_defs().iter().filter(|d| d.kind == EffectKind::Video && d.category.first() == Some(&"Video Effects")) {
             let f = d.category[1];

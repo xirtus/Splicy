@@ -12,6 +12,7 @@
 
 #[cfg(not(target_os = "hermit"))]
 pub mod analog_pipeline;
+pub mod gleech_shader;
 pub mod hap;
 pub mod isf_compiler;
 #[cfg(not(target_os = "hermit"))]
@@ -1410,6 +1411,40 @@ impl GpuCompositor {
         {
             let _ = (compiled, input_rgba, width, height, time, params);
             Err("ISF GPU compilation requires desktop wgpu backend".into())
+        }
+    }
+
+    /// Execute a `.gleech-shader` package (WGSL or GLSL) into an RGBA8 output buffer on the hardware GPU.
+    pub fn render_gleech_shader(
+        &self,
+        pkg: &gleech_shader::GleechShaderPackage,
+        src_rgba: Option<&[u8]>,
+        width: u32,
+        height: u32,
+        time: f32,
+        params: &[(String, f32)],
+    ) -> Result<Vec<u8>, String> {
+        #[cfg(not(target_os = "hermit"))]
+        {
+            let wgpu_engine = self
+                .engine
+                .wgpu()
+                .ok_or_else(|| "no hardware wgpu adapter available for gleech-shader".to_string())?;
+            gleech_shader::render_gleech_shader_wgpu(
+                wgpu_engine.device(),
+                wgpu_engine.queue(),
+                pkg,
+                src_rgba,
+                width,
+                height,
+                time,
+                params,
+            )
+        }
+        #[cfg(target_os = "hermit")]
+        {
+            let _ = (pkg, src_rgba, width, height, time, params);
+            Err("gleech-shader GPU execution requires desktop wgpu backend".into())
         }
     }
 

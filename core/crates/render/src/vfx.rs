@@ -18,6 +18,7 @@ mod color;
 pub(crate) use color::cdl;
 mod distort;
 pub mod glitch;
+pub mod glitch_ext;
 mod immersive;
 mod lights;
 mod stylize;
@@ -599,6 +600,12 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) -> bool {
         "pixel_sort" => apply_nle_pixel_sort(img, e, cx),
         "address_scramble" => apply_nle_address_scramble(img, e, cx),
         "datamosh" => apply_nle_datamosh(img, e, cx),
+        "jpeg_breakup" => apply_nle_jpeg_breakup(img, e, cx),
+        "led_matrix" => apply_nle_led_matrix(img, e, cx),
+        "glyph_ascii" => apply_nle_glyph_ascii(img, e, cx),
+        "pixel_stretch" => apply_nle_pixel_stretch(img, e, cx),
+        "ordered_dither" => apply_nle_ordered_dither(img, e, cx),
+        "cross_mosh" => apply_nle_cross_mosh(img, e, cx),
         // Text
         "simple_text" => text::simple_text(img, e, cx),
         "metadata_burnin" => text::metadata_burnin(img, e, cx),
@@ -762,4 +769,48 @@ fn apply_nle_datamosh(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
         seed: fv(e, "seed", cx).round().clamp(0.0, 65535.0) as u32,
     };
     glitch::apply_datamosh(img, prev.as_ref(), &cfg);
+}
+
+fn apply_nle_jpeg_breakup(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let quality_loss = fv(e, "quality_loss", cx);
+    let block_dropout = fv(e, "block_dropout", cx);
+    let seed = fv(e, "seed", cx).round().clamp(0.0, 65535.0) as u32;
+    glitch_ext::jpeg_breakup(img, quality_loss, block_dropout, seed);
+}
+
+fn apply_nle_led_matrix(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let cell_size = (fv(e, "cell_size", cx) * cx.px_scale).round().clamp(2.0, 64.0) as u32;
+    let gap = fv(e, "gap", cx);
+    let subpixel = bv(e, "subpixel");
+    glitch_ext::led_matrix(img, cell_size, gap, subpixel);
+}
+
+fn apply_nle_glyph_ascii(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let cell_size = (fv(e, "cell_size", cx) * cx.px_scale).round().clamp(4.0, 64.0) as u32;
+    let colorize = fv(e, "colorize", cx);
+    glitch_ext::glyph_ascii(img, cell_size, colorize);
+}
+
+fn apply_nle_pixel_stretch(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let threshold = fv(e, "threshold", cx);
+    let stretch_len = (fv(e, "stretch_len", cx) * cx.px_scale).round().clamp(0.0, 512.0) as u32;
+    let vertical = bv(e, "vertical");
+    let drag = fv(e, "drag", cx);
+    glitch_ext::pixel_stretch(img, threshold, stretch_len, vertical, drag);
+}
+
+fn apply_nle_ordered_dither(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let levels = fv(e, "levels", cx).round().clamp(2.0, 64.0) as u32;
+    let palette_id = chv(e, "palette_id");
+    let strength = fv(e, "strength", cx);
+    glitch_ext::ordered_dither(img, levels, palette_id, strength);
+}
+
+fn apply_nle_cross_mosh(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let block_size = (fv(e, "block_size", cx) * cx.px_scale).round().clamp(4.0, 128.0) as u32;
+    let amount = fv(e, "amount", cx);
+    let shift_x = (fv(e, "shift_x", cx) * cx.px_scale).round().clamp(-256.0, 256.0) as i32;
+    let shift_y = (fv(e, "shift_y", cx) * cx.px_scale).round().clamp(-256.0, 256.0) as i32;
+    let seed = fv(e, "seed", cx).round().clamp(0.0, 65535.0) as u32;
+    glitch_ext::cross_mosh(img, block_size, amount, shift_x, shift_y, seed);
 }

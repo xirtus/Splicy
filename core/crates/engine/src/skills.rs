@@ -139,6 +139,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
     .into_iter()
     .chain(crate::vj_skills::commands())
     .chain(crate::streamtube::commands())
+    .chain(crate::variations::commands())
     .collect()
 }
 
@@ -166,6 +167,7 @@ fn list_skills(_: &mut Session, _: &Value) -> Result<Value> {
             {"slash": "/vj-analog-glitch", "command": "skills.vjAnalogGlitch", "summary": "Configure NTSC/PAL analog composite signal, interlacing, databending & FFT glitch routes"},
             {"slash": "/import-url", "command": "streamtube.importUrl", "summary": "Import a YouTube / StreamTube URL with optional trimming, captions, SponsorBlock markers & timeline placement"},
             {"slash": "/vj-import-url", "command": "streamtube.importToVjPad", "summary": "Import a YouTube / StreamTube URL directly onto a live VJ clip pad with optional loop region"},
+            {"slash": "/explore-variations", "command": "variations.explore", "summary": "Generate deterministic mutated VJ/fractal/analog-glitch variations around the current state"},
         ]
     }))
 }
@@ -241,6 +243,9 @@ fn run_skill(s: &mut Session, p: &Value) -> Result<Value> {
                 return res;
             }
             if let Some(res) = crate::streamtube::run_slash_command(s, other, rest, &mut args) {
+                return res;
+            }
+            if let Some(res) = crate::variations::run_slash_command(s, other, rest, &mut args) {
                 return res;
             }
             Err(bad(CMD, format!("unknown skill `/{other}` (call `skills.list` to see available skills)")))

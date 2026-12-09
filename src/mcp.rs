@@ -16,9 +16,13 @@ use filmcraft_gpu::{AnalogStandard, CompositeSignalParams, GpuCompositor, GpuOp}
 use serde_json::{Value, json};
 
 #[cfg(not(target_os = "hermit"))]
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(not(target_os = "hermit"))]
 use std::net::{TcpListener, TcpStream};
+#[cfg(all(unix, not(target_os = "hermit")))]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(all(unix, not(target_os = "hermit")))]
+use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(not(target_os = "hermit"))]
 use std::sync::mpsc::{self, Receiver, Sender};
 #[cfg(not(target_os = "hermit"))]
@@ -30,18 +34,145 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "splicy-studio";
 const SERVER_VERSION: &str = "0.2.10";
 
+/// Permission tier enforced on MCP `tools/call` requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpPermissionMode {
+    /// Read-only inspection, status, listing, and shader probe/compile preview.
+    Observe,
+    /// In-memory timeline, VJ, modulation, and variation editing; blocks disk/network writes.
+    Edit,
+    /// Full unrestricted access including export and file/network import.
+    FullControl,
+}
+
+impl McpPermissionMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "observe" => Some(Self::Observe),
+            "edit" => Some(Self::Edit),
+            "full" | "full_control" => Some(Self::FullControl),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::Edit => "edit",
+            Self::FullControl => "full_control",
+        }
+    }
+
+    pub fn allows_command(self, cmd: &str) -> Result<(), String> {
+        match self {
+            Self::FullControl => Ok(()),
+            Self::Observe => {
+                let allowed = cmd.ends_with(".inspect")
+                    || cmd.ends_with(".status")
+                    || cmd.contains(".list")
+                    || cmd.ends_with("List")
+                    || cmd == "scopes.read"
+                    || cmd == "variations.list";
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "permission denied: command `{cmd}` is blocked in MCP `observe` mode (read-only inspection only)"
+                    ))
+                }
+            }
+            Self::Edit => {
+                let blocked = cmd.starts_with("export.")
+                    || cmd == "file.exportMedia"
+                    || cmd == "file.import"
+                    || cmd.starts_with("streamtube.import");
+                if blocked {
+                    Err(format!(
+                        "permission denied: command `{cmd}` is blocked in MCP `edit` mode (requires `full_control`)"
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    pub fn allows_gpu_op(self, op: &str) -> Result<(), String> {
+        match self {
+            Self::FullControl | Self::Edit => Ok(()),
+            Self::Observe => match op {
+                "probe" | "compile_isf" | "compile_graph" | "list_analog_glitch_ops" => Ok(()),
+                _ => Err(format!(
+                    "permission denied: gpu shader op `{op}` is blocked in MCP `observe` mode (probe/compile only)"
+                )),
+            },
+        }
+    }
+}
+
+/// Generate a copy-paste MCP client configuration snippet (`antigravity`, `claude`, `cursor`, `codex`).
+pub fn mcp_config_snippet(client: &str, mode: McpPermissionMode, connect_addr: Option<&str>) -> Result<String, String> {
+    let mut args: Vec<String> = vec!["--mcp".to_string()];
+    if mode != McpPermissionMode::FullControl {
+        args.push("--mcp-mode".to_string());
+        args.push(mode.as_str().to_string());
+    }
+    if let Some(addr) = connect_addr.filter(|a| !a.trim().is_empty()) {
+        args.push("--connect".to_string());
+        args.push(addr.to_string());
+    }
+
+    match client.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "antigravity" | "claude" | "claude_desktop" | "cursor" => {
+            let doc = json!({
+                "mcpServers": {
+                    "splicy-studio": {
+                        "command": "splicy-studio",
+                        "args": args
+                    }
+                }
+            });
+            serde_json::to_string_pretty(&doc).map_err(|e| format!("failed to serialize MCP config JSON: {e}"))
+        }
+        "codex" => {
+            let quoted_args: Vec<String> = args
+                .iter()
+                .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+                .collect();
+            Ok(format!(
+                "[mcp_servers.splicy-studio]\ncommand = \"splicy-studio\"\nargs = [{}]\n",
+                quoted_args.join(", ")
+            ))
+        }
+        other => Err(format!(
+            "unknown MCP config client `{other}` (expected: antigravity, claude, cursor, codex)"
+        )),
+    }
+}
+
 /// Native MCP JSON-RPC 2.0 server backed by either an in-process [`Session`] or a remote
 /// Splicy Studio GUI instance reachable over [`LiveBridge`].
 pub struct McpServer {
     pub session: Session,
     remote_addr: Option<String>,
+    permission_mode: McpPermissionMode,
 }
 
 impl McpServer {
     /// Construct a new MCP server using `session` for local execution, or forwarding
-    /// session commands over TCP to `remote_addr` when `--connect` is set.
+    /// session commands over TCP/Unix socket to `remote_addr` when `--connect` is set.
     pub fn new(session: Session, remote_addr: Option<String>) -> Self {
-        Self { session, remote_addr }
+        Self {
+            session,
+            remote_addr,
+            permission_mode: McpPermissionMode::FullControl,
+        }
+    }
+
+    /// Override the active [`McpPermissionMode`] for this server.
+    pub fn with_permission_mode(mut self, mode: McpPermissionMode) -> Self {
+        self.permission_mode = mode;
+        self
     }
 
     /// Process a single newline-delimited JSON-RPC 2.0 message and return an optional
@@ -106,11 +237,11 @@ impl McpServer {
     fn execute_command(&mut self, command: &str, params: Value) -> Result<Value, String> {
         #[cfg(not(target_os = "hermit"))]
         if let Some(addr) = self.remote_addr.as_deref() {
-            return forward_tcp_command(addr, command, params);
+            return forward_remote_command(addr, command, params);
         }
         #[cfg(target_os = "hermit")]
         if self.remote_addr.is_some() {
-            return Err("remote TCP bridge is not available on hermit target".to_string());
+            return Err("remote bridge is not available on hermit target".to_string());
         }
         self.session.execute(command, params).map_err(|e| e.to_string())
     }
@@ -147,8 +278,19 @@ impl McpServer {
         let extra = args.get("params").cloned().unwrap_or_else(|| json!({}));
 
         if command.starts_with("skills.") {
+            self.permission_mode.allows_command(command)?;
             self.execute_command(command, extra)
         } else {
+            self.permission_mode.allows_command("skills.run")?;
+            let head = command
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('/')
+                .to_ascii_lowercase();
+            if matches!(head.as_str(), "import-url" | "import_url" | "vj-import-url" | "vj_import_url") {
+                self.permission_mode.allows_command("streamtube.importUrl")?;
+            }
             self.execute_command("skills.run", json!({ "command": command, "args": extra }))
         }
     }
@@ -167,6 +309,7 @@ impl McpServer {
         } else {
             action.to_string()
         };
+        self.permission_mode.allows_command(&cmd)?;
         self.execute_command(&cmd, params)
     }
 
@@ -178,6 +321,7 @@ impl McpServer {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "missing required `command` string".to_string())?;
         let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+        self.permission_mode.allows_command(command)?;
         self.execute_command(command, params)
     }
 
@@ -188,6 +332,7 @@ impl McpServer {
             .ok_or_else(|| {
                 "missing required `op` (\"probe\" | \"compile_isf\" | \"compile_graph\" | \"list_analog_glitch_ops\" | \"run_analog_pipeline\" | \"run_glitch_op\")".to_string()
             })?;
+        self.permission_mode.allows_gpu_op(op)?;
 
         match op {
             "probe" => {
@@ -996,8 +1141,8 @@ fn encode_error(id: Value, code: i64, message: &str) -> String {
 
 /// Run the MCP server over standard input / standard output (newline-delimited JSON-RPC 2.0).
 #[cfg(not(target_os = "hermit"))]
-pub fn run_stdio(remote_addr: Option<String>) {
-    let mut server = McpServer::new(Session::default(), remote_addr);
+pub fn run_stdio(remote_addr: Option<String>, permission_mode: McpPermissionMode) {
+    let mut server = McpServer::new(Session::default(), remote_addr).with_permission_mode(permission_mode);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -1013,11 +1158,7 @@ pub fn run_stdio(remote_addr: Option<String>) {
 }
 
 #[cfg(not(target_os = "hermit"))]
-fn forward_tcp_command(addr: &str, command: &str, params: Value) -> Result<Value, String> {
-    let mut stream = TcpStream::connect(addr).map_err(|e| format!("failed to connect to {addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
+fn exchange_bridge_stream<S: Read + Write>(mut stream: S, addr: &str, command: &str, params: Value) -> Result<Value, String> {
     let payload = serde_json::to_string(&json!({
         "command": command,
         "params": params
@@ -1050,26 +1191,111 @@ fn forward_tcp_command(addr: &str, command: &str, params: Value) -> Result<Value
 }
 
 #[cfg(not(target_os = "hermit"))]
+fn forward_remote_command(addr: &str, command: &str, params: Value) -> Result<Value, String> {
+    if let Some(socket_path) = addr.strip_prefix("unix:") {
+        #[cfg(all(unix, not(target_os = "hermit")))]
+        {
+            if socket_path.trim().is_empty() {
+                return Err("empty unix socket path after `unix:`".to_string());
+            }
+            let stream = UnixStream::connect(socket_path).map_err(|e| format!("failed to connect to {addr}: {e}"))?;
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            return exchange_bridge_stream(stream, addr, command, params);
+        }
+        #[cfg(not(all(unix, not(target_os = "hermit"))))]
+        {
+            let _ = socket_path;
+            return Err("unix domain socket bridge is only supported on Unix desktop hosts".to_string());
+        }
+    }
+
+    let stream = TcpStream::connect(addr).map_err(|e| format!("failed to connect to {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    exchange_bridge_stream(stream, addr, command, params)
+}
+
+#[cfg(not(target_os = "hermit"))]
 struct BridgeRequest {
     command: String,
     params: Value,
     reply: Sender<Result<Value, String>>,
 }
 
-/// Live GUI TCP bridge (`--listen <addr>`): accepts newline-delimited
-/// `{"command":"...","params":{...}}` requests on a background listener thread and dispatches
-/// them safely on the GUI/engine thread whenever [`LiveBridge::poll`] is called.
+/// Live GUI TCP / Private Unix Domain Socket bridge (`--listen <addr>` or `--listen unix:<path>`):
+/// accepts newline-delimited `{"command":"...","params":{...}}` requests on a background listener
+/// thread and dispatches them safely on the GUI/engine thread whenever [`LiveBridge::poll`] is called.
 #[cfg(not(target_os = "hermit"))]
 pub struct LiveBridge {
     local_addr: String,
     rx: Receiver<BridgeRequest>,
+    #[cfg(all(unix, not(target_os = "hermit")))]
+    unix_socket_path: Option<std::path::PathBuf>,
+}
+
+#[cfg(not(target_os = "hermit"))]
+impl Drop for LiveBridge {
+    fn drop(&mut self) {
+        #[cfg(all(unix, not(target_os = "hermit")))]
+        if let Some(path) = self.unix_socket_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(not(target_os = "hermit"))]
 impl LiveBridge {
-    /// Bind a TCP listener on `addr` (e.g. `127.0.0.1:7070` or `127.0.0.1:0`) and spawn
-    /// a background acceptor thread.
+    /// Bind a TCP (`127.0.0.1:7070`) or private Unix domain socket (`unix:/tmp/splicy.sock`,
+    /// mode `0600`) listener and spawn a background acceptor thread.
     pub fn bind(addr: &str) -> Result<Self, String> {
+        if let Some(socket_path) = addr.strip_prefix("unix:") {
+            #[cfg(all(unix, not(target_os = "hermit")))]
+            {
+                let trimmed = socket_path.trim();
+                if trimmed.is_empty() {
+                    return Err("empty unix socket path after `unix:`".to_string());
+                }
+                let path = std::path::PathBuf::from(trimmed);
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    let _ = std::fs::remove_file(&path);
+                }
+                let listener = UnixListener::bind(&path).map_err(|e| format!("bind unix:{trimmed}: {e}"))?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("chmod 0600 {trimmed}: {e}"))?;
+
+                let local_addr = format!("unix:{trimmed}");
+                let (tx, rx) = mpsc::channel::<BridgeRequest>();
+
+                thread::Builder::new()
+                    .name("splicy-mcp-unix-bridge".to_string())
+                    .spawn(move || {
+                        for incoming in listener.incoming() {
+                            let Ok(stream) = incoming else { continue };
+                            let conn_tx = tx.clone();
+                            let _ = thread::Builder::new()
+                                .name("splicy-mcp-unix-client".to_string())
+                                .spawn(move || {
+                                    let Ok(write_stream) = stream.try_clone() else { return };
+                                    handle_bridge_io(stream, write_stream, conn_tx);
+                                });
+                        }
+                    })
+                    .map_err(|e| format!("spawn unix listener thread: {e}"))?;
+
+                return Ok(Self {
+                    local_addr,
+                    rx,
+                    unix_socket_path: Some(path),
+                });
+            }
+            #[cfg(not(all(unix, not(target_os = "hermit"))))]
+            {
+                let _ = socket_path;
+                return Err("unix domain socket bridge is only supported on Unix desktop hosts".to_string());
+            }
+        }
+
         let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
         let local_addr = listener
             .local_addr()
@@ -1085,15 +1311,23 @@ impl LiveBridge {
                     let conn_tx = tx.clone();
                     let _ = thread::Builder::new()
                         .name("splicy-mcp-client".to_string())
-                        .spawn(move || handle_bridge_connection(stream, conn_tx));
+                        .spawn(move || {
+                            let Ok(write_stream) = stream.try_clone() else { return };
+                            handle_bridge_io(stream, write_stream, conn_tx);
+                        });
                 }
             })
             .map_err(|e| format!("spawn listener thread: {e}"))?;
 
-        Ok(Self { local_addr, rx })
+        Ok(Self {
+            local_addr,
+            rx,
+            #[cfg(all(unix, not(target_os = "hermit")))]
+            unix_socket_path: None,
+        })
     }
 
-    /// The bound socket address (useful when binding to port `0`).
+    /// The bound socket address (useful when binding to port `0` or a `unix:<path>` socket).
     pub fn local_addr(&self) -> &str {
         &self.local_addr
     }
@@ -1112,10 +1346,8 @@ impl LiveBridge {
 }
 
 #[cfg(not(target_os = "hermit"))]
-fn handle_bridge_connection(stream: TcpStream, tx: Sender<BridgeRequest>) {
-    let Ok(write_stream) = stream.try_clone() else { return };
-    let mut writer = write_stream;
-    let reader = BufReader::new(stream);
+fn handle_bridge_io<R: Read, W: Write>(reader_stream: R, mut writer: W, tx: Sender<BridgeRequest>) {
+    let reader = BufReader::new(reader_stream);
 
     for line_res in reader.lines() {
         let Ok(line) = line_res else { break };
@@ -1552,5 +1784,307 @@ mod tests {
             assert_eq!(g_json["op"], glitch_op);
             assert_eq!(g_json["allFinite"], true);
         }
+    }
+
+    #[test]
+    fn mcp_permission_observe_blocks_mutations_and_allows_inspection() {
+        assert_eq!(McpPermissionMode::parse("observe"), Some(McpPermissionMode::Observe));
+        assert_eq!(McpPermissionMode::parse("edit"), Some(McpPermissionMode::Edit));
+        assert_eq!(McpPermissionMode::parse("full"), Some(McpPermissionMode::FullControl));
+        assert_eq!(McpPermissionMode::parse("full_control"), Some(McpPermissionMode::FullControl));
+        assert_eq!(McpPermissionMode::parse("nope"), None);
+
+        let mut server = McpServer::new(Session::default(), None).with_permission_mode(McpPermissionMode::Observe);
+
+        // Allowed: project.inspect, variations.list, gpu probe & compile_graph
+        let inspect = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 70,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_run_command",
+                    "arguments": { "command": "project.inspect", "params": {} }
+                }
+            }),
+        );
+        assert_eq!(inspect["result"]["isError"], false);
+
+        let var_list = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 71,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_run_command",
+                    "arguments": { "command": "variations.list", "params": {} }
+                }
+            }),
+        );
+        assert_eq!(var_list["result"]["isError"], false);
+
+        let probe = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 72,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_gpu_shader",
+                    "arguments": { "op": "probe" }
+                }
+            }),
+        );
+        assert_eq!(probe["result"]["isError"], false);
+
+        // Blocked: mutating VJ command and variations.explore
+        let blocked_vj = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 73,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_vj_live",
+                    "arguments": { "action": "vj.setCrossfader", "params": { "value": 0.5 } }
+                }
+            }),
+        );
+        assert_eq!(blocked_vj["result"]["isError"], true);
+        assert!(blocked_vj["result"]["content"][0]["text"].as_str().unwrap_or("").contains("permission denied"));
+
+        let blocked_explore = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 74,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_smart_action",
+                    "arguments": { "command": "/explore-variations", "params": { "seed": 1 } }
+                }
+            }),
+        );
+        assert_eq!(blocked_explore["result"]["isError"], true);
+    }
+
+    #[test]
+    fn mcp_permission_edit_allows_vj_variations_and_blocks_exports() {
+        let mut server = McpServer::new(Session::default(), None).with_permission_mode(McpPermissionMode::Edit);
+
+        let vj_ok = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 80,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_vj_live",
+                    "arguments": { "action": "vj.setCrossfader", "params": { "value": 0.65 } }
+                }
+            }),
+        );
+        assert_eq!(vj_ok["result"]["isError"], false);
+
+        let var_ok = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 81,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_run_command",
+                    "arguments": { "command": "variations.explore", "params": { "seed": 12, "count": 4 } }
+                }
+            }),
+        );
+        assert_eq!(var_ok["result"]["isError"], false);
+
+        for blocked_cmd in ["export.start", "file.import", "streamtube.importUrl"] {
+            let resp = rpc(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 82,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "splicy_run_command",
+                        "arguments": { "command": blocked_cmd, "params": {} }
+                    }
+                }),
+            );
+            assert_eq!(resp["result"]["isError"], true, "expected {blocked_cmd} to be blocked in edit mode");
+            assert!(resp["result"]["content"][0]["text"].as_str().unwrap_or("").contains("permission denied"));
+        }
+    }
+
+    #[test]
+    fn mcp_config_snippet_generates_valid_json_and_toml() {
+        for client in ["antigravity", "claude", "cursor"] {
+            let out = mcp_config_snippet(client, McpPermissionMode::Edit, Some("unix:/tmp/splicy.sock"))
+                .expect("valid json client");
+            let parsed: Value = serde_json::from_str(&out).expect("valid JSON snippet");
+            assert_eq!(parsed["mcpServers"]["splicy-studio"]["command"], "splicy-studio");
+            let args = parsed["mcpServers"]["splicy-studio"]["args"].as_array().expect("args array");
+            assert_eq!(
+                args,
+                &vec![
+                    json!("--mcp"),
+                    json!("--mcp-mode"),
+                    json!("edit"),
+                    json!("--connect"),
+                    json!("unix:/tmp/splicy.sock"),
+                ]
+            );
+        }
+
+        let codex = mcp_config_snippet("codex", McpPermissionMode::Observe, None).expect("codex toml");
+        assert!(codex.contains("[mcp_servers.splicy-studio]"));
+        assert!(codex.contains("command = \"splicy-studio\""));
+        assert!(codex.contains("\"--mcp\""));
+        assert!(codex.contains("\"--mcp-mode\""));
+        assert!(codex.contains("\"observe\""));
+
+        assert!(mcp_config_snippet("unknown-client", McpPermissionMode::FullControl, None).is_err());
+    }
+
+    #[cfg(all(unix, not(target_os = "hermit")))]
+    #[test]
+    fn mcp_live_bridge_unix_socket_roundtrip_and_mode_0600() {
+        let dir = filmcraft_engine::private_temp_dir().expect("private temp dir");
+        let sock_path = dir.join(format!("splicy-mcp-test-{}.sock", std::process::id()));
+        let addr = format!("unix:{}", sock_path.display());
+
+        let bridge = LiveBridge::bind(&addr).expect("bind unix socket");
+        let mode = std::fs::metadata(&sock_path).expect("stat socket").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let connect_addr = bridge.local_addr().to_string();
+        let client_handle = thread::spawn(move || {
+            let mut remote_server = McpServer::new(Session::default(), Some(connect_addr));
+            rpc(
+                &mut remote_server,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 90,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "splicy_vj_live",
+                        "arguments": {
+                            "action": "vj.setCrossfader",
+                            "params": { "value": 0.33 }
+                        }
+                    }
+                }),
+            )
+        });
+
+        let mut gui_session = Session::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if bridge.poll(&mut gui_session) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let resp = client_handle.join().expect("client thread");
+        assert_eq!(resp["result"]["isError"], false);
+        let payload: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().expect("text")).expect("json");
+        assert!((payload["crossfader"].as_f64().unwrap_or(0.0) - 0.33).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mcp_variations_explore_apply_branch_list_and_slash_skill() {
+        let mut server = McpServer::new(Session::default(), None);
+
+        // /explore-variations via splicy_smart_action (deterministic seed)
+        let r1 = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_smart_action",
+                    "arguments": {
+                        "command": "/explore-variations",
+                        "params": { "seed": 4242, "count": 5, "strength": 0.4 }
+                    }
+                }
+            }),
+        );
+        assert_eq!(r1["result"]["isError"], false);
+        let p1: Value = serde_json::from_str(r1["result"]["content"][0]["text"].as_str().expect("text")).expect("json");
+        assert_eq!(p1["seed"], 4242);
+        assert_eq!(p1["count"], 5);
+        assert_eq!(p1["cards"].as_array().expect("cards").len(), 5);
+        let card2_seed = p1["cards"][2]["seed"].as_u64().expect("card2 seed");
+        let card2_xf = p1["cards"][2]["crossfader"].as_f64().expect("card2 xf");
+
+        // Apply card 2
+        let r2 = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 92,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_run_command",
+                    "arguments": {
+                        "command": "variations.apply",
+                        "params": { "index": 2 }
+                    }
+                }
+            }),
+        );
+        assert_eq!(r2["result"]["isError"], false);
+        assert!((f64::from(server.session.vj.crossfader) - card2_xf).abs() < 1e-5);
+
+        // Branch from card 2
+        let r3 = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 93,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_run_command",
+                    "arguments": {
+                        "command": "variations.branch",
+                        "params": { "index": 2, "strength": 0.2, "count": 4 }
+                    }
+                }
+            }),
+        );
+        assert_eq!(r3["result"]["isError"], false);
+        let p3: Value = serde_json::from_str(r3["result"]["content"][0]["text"].as_str().expect("text")).expect("json");
+        assert_eq!(p3["parentIndex"], 2);
+        assert_eq!(p3["parentSeed"], card2_seed);
+        assert_eq!(p3["count"], 4);
+
+        // List current variations
+        let r4 = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 94,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_run_command",
+                    "arguments": {
+                        "command": "variations.list",
+                        "params": {}
+                    }
+                }
+            }),
+        );
+        assert_eq!(r4["result"]["isError"], false);
+        let p4: Value = serde_json::from_str(r4["result"]["content"][0]["text"].as_str().expect("text")).expect("json");
+        assert_eq!(p4["count"], 4);
+        assert_eq!(p4["lastSeed"], p3["seed"]);
     }
 }
