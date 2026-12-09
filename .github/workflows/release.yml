@@ -25,7 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
             bin_ext: ''
@@ -63,8 +63,28 @@ jobs:
           path: sexos
           submodules: false
           sparse-checkout: |
-            crates
             assets/fonts
+            assets/icons
+            crates/leeloo-accounts
+            crates/leeloo-keychain
+            crates/leeloo-trousseau
+            crates/leeloo-wink
+            crates/sex-app
+            crates/sex-config
+            crates/sex-egui
+            crates/sex-fetch
+            crates/sex-font
+            crates/sex-icons
+            crates/sex-net-config
+            crates/sex-pdx
+            crates/sex-shape
+            crates/sex-spell
+            crates/sex-std
+            crates/sex-textedit
+            crates/sex-theme
+            crates/sex-trust-config
+            crates/sex-vt
+            crates/sexfs
 
       - name: Checkout Splicy Studio
         uses: actions/checkout@v4
@@ -160,6 +180,12 @@ jobs:
         with:
           toolchain: nightly-2026-07-22
           components: rust-src
+
+      - name: Install llvm-readelf for SexOS PIE verification
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq llvm
 
       - name: Build SexOS PIE binary (x86_64-sex-std)
         shell: bash
