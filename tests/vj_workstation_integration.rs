@@ -152,3 +152,61 @@ fn vj_pixel_fx_and_isf_parser_work_end_to_end() {
     assert_eq!(isf.description, "CRT Glitch");
     assert_eq!(isf.inputs.len(), 1);
 }
+
+#[test]
+fn universal_midi_and_osc_mapping_learn_presets_and_udp_roundtrip() {
+    let mut s = Session::default();
+    let (proj, seq_id) = demo::demo_project(&s.media);
+    s.project = std::sync::Arc::new(proj);
+    s.state.active_sequence = Some(seq_id);
+    s.execute("vj.populateDemoDeck", json!({})).unwrap();
+
+    // 1. Load 32-key MIDI keyboard preset (Notes 36..67 -> 4x8 clips, CC 1 -> crossfader, CC 74 -> fractal morph)
+    let pr = s.execute("control.loadPreset", json!({"preset": "midi_keyboard_32"})).unwrap();
+    assert!(pr["mappings"].as_u64().unwrap() >= 40);
+
+    // Note On Ch1 Note 38 (Layer 0, Col 2) triggers clip pad!
+    let r = s.execute("control.midiBytes", json!({"bytes": [0x90, 38, 127]})).unwrap();
+    assert_eq!(r["matched"], 1);
+    assert_eq!(s.vj.layers[0].active_col, Some(2));
+
+    // CC 1 (Mod Wheel) = 64 (~0.504) moves A/B crossfader!
+    s.execute("control.midiBytes", json!({"bytes": [0xB0, 1, 127]})).unwrap();
+    assert!((s.vj.crossfader - 1.0).abs() < 0.01);
+
+    // CC 74 (Knob) = 64 moves 3D SDF Fractal Morph!
+    s.execute("control.midiBytes", json!({"bytes": [0xB0, 74, 64]})).unwrap();
+    assert!((s.vj.fractal.morph - 64.0 / 127.0).abs() < 0.02);
+
+    // 2. One-Click MIDI Learn: arm Layer 2 ChromaKey similarity, twist CC 21 -> auto-binds & updates!
+    s.execute(
+        "control.learnStart",
+        json!({"command": "vj.setChromaKey", "params": {"layer": 2, "enabled": true}, "valueKey": "similarity", "min": 0.1, "max": 0.8}),
+    )
+    .unwrap();
+    let learned = s.execute("control.midiBytes", json!({"bytes": [0xB0, 21, 127]})).unwrap();
+    assert_eq!(learned["learned"], true);
+    assert!(s.vj.layers[2].chroma_key.enabled);
+    assert!((s.vj.layers[2].chroma_key.similarity - 0.8).abs() < 0.02);
+
+    // 3. Export & re-import mapping profile JSON
+    let exported = s.execute("control.exportMap", json!({})).unwrap();
+    let count = exported["mappings"].as_array().unwrap().len();
+    s.execute("control.clear", json!({})).unwrap();
+    assert_eq!(s.control.mappings.len(), 0);
+    let imported = s.execute("control.importMap", exported).unwrap();
+    assert_eq!(imported["imported"], count);
+
+    // 4. TouchOSC / Resolume preset + real local UDP OSC 1.0 packet round-trip!
+    s.execute("control.loadPreset", json!({"preset": "touchosc_resolume"})).unwrap();
+    let osc = s.execute("control.startOsc", json!({"port": 0})).unwrap();
+    let port = osc["port"].as_u64().unwrap() as u16;
+    let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let pkt = filmcraft_engine::midi_osc::OscMessage::encode_float("/composition/crossfader/phase", 0.25);
+    sender.send_to(&pkt, ("127.0.0.1", port)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let polled = s.execute("control.pollOsc", json!({})).unwrap();
+    assert_eq!(polled["processed"], 1);
+    assert!((s.vj.crossfader - 0.25).abs() < 0.01);
+    s.execute("control.stopOsc", json!({})).unwrap();
+}

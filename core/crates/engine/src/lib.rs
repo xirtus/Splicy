@@ -33,6 +33,7 @@ pub mod media_pool;
 #[cfg(not(target_arch = "wasm32"))]
 mod media_queue;
 pub mod media_watch;
+pub mod midi_osc;
 pub mod mixer;
 pub mod moan;
 pub mod multicam;
@@ -599,6 +600,8 @@ pub struct Session {
     pub media_scan: Option<media_watch::MediaScan>,
     /// Live VJ Workstation deck (Resolume / ArKaos-style multi-layer clip mixer & FX rack).
     pub vj: vj::VjDeck,
+    /// Universal MIDI 1.0 & OSC 1.0 controller mappings + Learn state.
+    pub control: midi_osc::ControlState,
 }
 
 /// An export advanced a batch at a time on the host's thread ([`Session::pump_jobs`]).
@@ -695,6 +698,7 @@ impl Session {
             media_stamps: Default::default(),
             media_scan: None,
             vj: Default::default(),
+            control: Default::default(),
         }
     }
 

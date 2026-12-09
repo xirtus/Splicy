@@ -17,6 +17,13 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     ui.painter().rect_filled(rect, 0.0, t.panel_bg);
     let mut actions: Vec<(String, Value)> = Vec::new();
     let deck = app.session.vj.clone();
+    let osc_port = app.session.control.osc_port;
+    let is_learning = app.session.control.learning.is_some();
+    let map_count = app.session.control.mappings.len();
+    let last_ctrl = app.session.control.last_message.clone();
+    if osc_port.is_some() {
+        let _ = app.session.execute("control.pollOsc", json!({}));
+    }
     let now_ms = app.now() * 1000.0;
 
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(PAD)).id_salt("vj-workstation"));
@@ -246,6 +253,47 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let mut orbit = frac.orbit_shift;
             if ui.add(egui::Slider::new(&mut orbit, 0.0..=1.0).text("Orbit Trap")).changed() {
                 actions.push(("vj.setFractal".into(), json!({"orbitShift": orbit})));
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        // ---- Universal MIDI 1.0 & OSC 1.0 Controller Mapping + Learn
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("MIDI / OSC:").font(Tokens::semibold(11.5)).color(t.accent));
+            let learn_lbl = if is_learning { "LEARN [ARMED — Move Knob/Key]" } else { "MIDI/OSC Learn (Crossfader)" };
+            if ui.selectable_label(is_learning, learn_lbl).clicked() {
+                if is_learning {
+                    actions.push(("control.learnCancel".into(), json!({})));
+                } else {
+                    actions.push(("control.learnStart".into(), json!({"command": "vj.setCrossfader", "valueKey": "value", "min": 0.0, "max": 1.0})));
+                }
+            }
+            if ui.small_button("32-Key MIDI").clicked() {
+                actions.push(("control.loadPreset".into(), json!({"preset": "midi_keyboard_32"})));
+            }
+            if ui.small_button("APC40 / Grid").clicked() {
+                actions.push(("control.loadPreset".into(), json!({"preset": "apc40_launchpad"})));
+            }
+            if ui.small_button("TouchOSC").clicked() {
+                actions.push(("control.loadPreset".into(), json!({"preset": "touchosc_resolume"})));
+            }
+            let osc_lbl = match osc_port {
+                Some(p) => format!("OSC :{p} [ON]"),
+                None => "Start OSC :7000".into(),
+            };
+            if ui.selectable_label(osc_port.is_some(), osc_lbl).clicked() {
+                if osc_port.is_some() {
+                    actions.push(("control.stopOsc".into(), json!({})));
+                } else {
+                    actions.push(("control.startOsc".into(), json!({"port": 7000})));
+                }
+            }
+            ui.label(egui::RichText::new(format!("{map_count} maps")).color(t.text_dim).size(11.0));
+            if !last_ctrl.is_empty() {
+                ui.label(egui::RichText::new(format!("Last: {last_ctrl}")).color(t.text).size(11.0));
             }
         });
     });
