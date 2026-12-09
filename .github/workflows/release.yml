@@ -55,36 +55,38 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       # Splicy Studio references SexOS workspace crates via relative path (../../crates/sex-egui).
-      # Sparse-checkout only `crates` so Windows/macOS/Linux skip unrelated OS/kernel files.
+      # Use --no-checkout + sparse-checkout set before checkout so Windows never touches
+      # unrelated reserved filenames (e.g. crates/sex-gpu-amd/src/aux.rs).
       - name: Checkout SexOS workspace
-        uses: actions/checkout@v4
-        with:
-          repository: Xaebia/sexos
-          path: sexos
-          submodules: false
-          sparse-checkout: |
-            assets/fonts
-            assets/icons
-            crates/leeloo-accounts
-            crates/leeloo-keychain
-            crates/leeloo-trousseau
-            crates/leeloo-wink
-            crates/sex-app
-            crates/sex-config
-            crates/sex-egui
-            crates/sex-fetch
-            crates/sex-font
-            crates/sex-icons
-            crates/sex-net-config
-            crates/sex-pdx
-            crates/sex-shape
-            crates/sex-spell
-            crates/sex-std
-            crates/sex-textedit
-            crates/sex-theme
-            crates/sex-trust-config
-            crates/sex-vt
+        shell: bash
+        run: |
+          git clone --depth 1 --filter=blob:none --no-checkout https://github.com/Xaebia/sexos.git sexos
+          cd sexos
+          git sparse-checkout init --cone
+          git sparse-checkout set \
+            assets/fonts \
+            assets/icons \
+            crates/leeloo-accounts \
+            crates/leeloo-keychain \
+            crates/leeloo-trousseau \
+            crates/leeloo-wink \
+            crates/sex-app \
+            crates/sex-config \
+            crates/sex-egui \
+            crates/sex-fetch \
+            crates/sex-font \
+            crates/sex-icons \
+            crates/sex-net-config \
+            crates/sex-pdx \
+            crates/sex-shape \
+            crates/sex-spell \
+            crates/sex-std \
+            crates/sex-textedit \
+            crates/sex-theme \
+            crates/sex-trust-config \
+            crates/sex-vt \
             crates/sexfs
+          git checkout HEAD
 
       - name: Checkout Splicy Studio
         uses: actions/checkout@v4
