@@ -6,6 +6,11 @@
 use std::collections::BTreeMap;
 
 use filmcraft_project::ItemId;
+use filmcraft_render::image::Image;
+use filmcraft_render::vfx::glitch::{
+    self, AddressScrambleConfig, AnalogStandard, CompositeSignalConfig, DatamoshConfig, FieldOrder, InterlaceMode, LineSyncDisruptConfig,
+    PixelSortConfig, PixelSortDirection, PixelSortKey, VideoInterlaceConfig,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -69,10 +74,35 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             "vj.addEffect",
             "Add Live VJ Effect",
             &["VJ", "Effects"],
-            r#"{"layer":n?,"kind":"rgb_split"|"crt_vhs"|"kaleidoscope"|"pixelate"|"strobe"|"edge_glow"|"isf","name":str?,"params":obj?}"#,
+            r#"{"layer":n?,"kind":"rgb_split"|"crt_vhs"|"kaleidoscope"|"pixelate"|"strobe"|"edge_glow"|"video_interlace"|"line_sync_disrupt"|"analog_composite"|"pixel_sort"|"address_scramble"|"datamosh"|"isf","name":str?,"params":obj?}"#,
             always,
             add_effect,
         ),
+        spec(
+            "vj.setInterlace",
+            "Configure VJ Video Interlace & Line/Sync",
+            &["VJ", "Analog & Glitch"],
+            r#"{"enabled":bool?,"mode":"FieldWeave"|"OddEvenInterleave"|"CombEnhance"|"ScanlineSkip"?,"fieldOrder":"TopFirst"|"BottomFirst"?,"lineHeight":n?,"secondLayer":n|null?,"comb":n?,"scanlineSkip":n?,"mix":n?,"syncEnabled":bool?,"hsyncTear":n?,"hsyncShear":n?,"vsyncRoll":n?,"frameCollapse":n?,"bitCrushBits":n?,"posterizeLevels":n?,"syncSeed":n?}"#,
+            always,
+            set_interlace,
+        ),
+        spec(
+            "vj.setAnalogComposite",
+            "Configure VJ Analog Composite Signal",
+            &["VJ", "Analog & Glitch"],
+            r#"{"enabled":bool?,"standard":"NTSC_358"|"PAL_443"?,"bandwidth14Mhz":n?,"dotCrawl":n?,"ycCrosstalk":n?,"chromaBleed":n?,"burstPhaseDeg":n?,"hueDrift":n?,"rgbSplitPx":n?,"voltageFold":n?,"foldResonance":n?,"looseSync":n?,"echoDecay":n?,"rescanFeedback":n?,"rescanZoom":n?,"rescanRotateDeg":n?,"mix":n?}"#,
+            always,
+            set_analog_composite,
+        ),
+        spec(
+            "vj.setGlitch",
+            "Configure VJ Digital Databending Glitch",
+            &["VJ", "Analog & Glitch"],
+            r#"{"pixelSortEnabled":bool?,"pixelSortDirection":"Horizontal"|"Vertical"|"Diagonal"?,"pixelSortKey":"Luminance"|"Hue"|"Saturation"|"Red"?,"pixelSortLow":n?,"pixelSortHigh":n?,"pixelSortMaxSpan":n?,"pixelSortReverse":bool?,"pixelSortMix":n?,"scrambleEnabled":bool?,"scrambleAmount":n?,"scrambleBlockSize":n?,"scrambleXorMask":n?,"scrambleStrideSkew":n?,"scrambleChannelShift":n?,"scrambleSeed":n?,"datamoshEnabled":bool?,"datamoshAmount":n?,"datamoshBlockSize":n?,"datamoshMvWarp":n?,"datamoshDropIFrames":bool?,"datamoshFbCorrupt":n?,"datamoshSeed":n?}"#,
+            always,
+            set_glitch,
+        ),
+        spec("vj.resetAnalogFeedback", "Reset Analog Rescan Feedback History", &["VJ", "Analog & Glitch"], "{}", always, reset_analog_feedback),
         spec(
             "vj.setEffectParam",
             "Set Live VJ Effect Parameter",
@@ -755,6 +785,155 @@ fn default_lfos() -> Vec<VjLfo> {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct VjAnalogGlitchState {
+    // R1: Video Interlace
+    pub interlace_enabled: bool,
+    pub interlace_mode: String,
+    pub interlace_field_order: String,
+    pub interlace_line_height: u32,
+    pub interlace_second_layer: Option<usize>,
+    pub interlace_comb: f32,
+    pub interlace_scanline_skip: f32,
+    pub interlace_mix: f32,
+
+    // R1: Line & Sync Disrupt
+    pub sync_enabled: bool,
+    pub hsync_tear: f32,
+    pub hsync_shear: f32,
+    pub vsync_roll: f32,
+    pub frame_collapse: f32,
+    pub bit_crush_bits: u32,
+    pub posterize_levels: u32,
+    pub sync_seed: u32,
+
+    // R2: Multi-Pass Analog Composite Signal
+    pub analog_enabled: bool,
+    pub analog_standard: String,
+    pub bandwidth_14mhz: f32,
+    pub dot_crawl: f32,
+    pub yc_crosstalk: f32,
+    pub chroma_bleed: f32,
+    pub burst_phase_deg: f32,
+    pub hue_drift: f32,
+    pub rgb_split_px: f32,
+    pub voltage_fold: f32,
+    pub fold_resonance: f32,
+    pub loose_sync: f32,
+    pub echo_decay: f32,
+    pub rescan_feedback: f32,
+    pub rescan_zoom: f32,
+    pub rescan_rotate_deg: f32,
+    pub analog_mix: f32,
+    pub feedback_reset_epoch: u64,
+
+    // R3: Digital Databending (Pixel Sort, Address Scramble, Datamosh)
+    pub pixel_sort_enabled: bool,
+    pub pixel_sort_direction: String,
+    pub pixel_sort_key: String,
+    pub pixel_sort_low: f32,
+    pub pixel_sort_high: f32,
+    pub pixel_sort_max_span: u32,
+    pub pixel_sort_reverse: bool,
+    pub pixel_sort_mix: f32,
+
+    pub scramble_enabled: bool,
+    pub scramble_amount: f32,
+    pub scramble_block_size: u32,
+    pub scramble_xor_mask: u32,
+    pub scramble_stride_skew: i32,
+    pub scramble_channel_shift: u32,
+    pub scramble_seed: u32,
+
+    pub datamosh_enabled: bool,
+    pub datamosh_amount: f32,
+    pub datamosh_block_size: u32,
+    pub datamosh_mv_warp: f32,
+    pub datamosh_drop_i_frames: bool,
+    pub datamosh_fb_corrupt: f32,
+    pub datamosh_seed: u32,
+}
+
+impl Default for VjAnalogGlitchState {
+    fn default() -> Self {
+        Self {
+            interlace_enabled: false,
+            interlace_mode: "FieldWeave".into(),
+            interlace_field_order: "TopFirst".into(),
+            interlace_line_height: 1,
+            interlace_second_layer: None,
+            interlace_comb: 0.45,
+            interlace_scanline_skip: 0.0,
+            interlace_mix: 1.0,
+
+            sync_enabled: false,
+            hsync_tear: 0.25,
+            hsync_shear: 0.0,
+            vsync_roll: 0.0,
+            frame_collapse: 0.0,
+            bit_crush_bits: 8,
+            posterize_levels: 64,
+            sync_seed: 1337,
+
+            analog_enabled: false,
+            analog_standard: "NTSC_358".into(),
+            bandwidth_14mhz: 0.75,
+            dot_crawl: 0.25,
+            yc_crosstalk: 0.20,
+            chroma_bleed: 0.30,
+            burst_phase_deg: 0.0,
+            hue_drift: 0.15,
+            rgb_split_px: 2.0,
+            voltage_fold: 0.0,
+            fold_resonance: 0.35,
+            loose_sync: 0.15,
+            echo_decay: 0.45,
+            rescan_feedback: 0.25,
+            rescan_zoom: 1.015,
+            rescan_rotate_deg: 0.5,
+            analog_mix: 1.0,
+            feedback_reset_epoch: 0,
+
+            pixel_sort_enabled: false,
+            pixel_sort_direction: "Horizontal".into(),
+            pixel_sort_key: "Luminance".into(),
+            pixel_sort_low: 0.20,
+            pixel_sort_high: 0.85,
+            pixel_sort_max_span: 128,
+            pixel_sort_reverse: false,
+            pixel_sort_mix: 1.0,
+
+            scramble_enabled: false,
+            scramble_amount: 0.40,
+            scramble_block_size: 16,
+            scramble_xor_mask: 27,
+            scramble_stride_skew: 0,
+            scramble_channel_shift: 0,
+            scramble_seed: 42,
+
+            datamosh_enabled: false,
+            datamosh_amount: 0.65,
+            datamosh_block_size: 16,
+            datamosh_mv_warp: 1.50,
+            datamosh_drop_i_frames: true,
+            datamosh_fb_corrupt: 0.20,
+            datamosh_seed: 777,
+        }
+    }
+}
+
+/// Optional multi-stream and temporal history inputs when applying [`VjDeck::apply_analog_glitch`].
+#[derive(Default)]
+pub struct VjGlitchRenderInput<'a> {
+    pub second_field: Option<&'a Image>,
+    pub analog_history: Option<&'a Image>,
+    pub next_analog_history: Option<&'a mut Image>,
+    pub prev_datamosh: Option<&'a Image>,
+    pub time_sec: f32,
+    pub frame_idx: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct VjDeck {
     pub bpm: f64,
     pub crossfader: f32,
@@ -767,6 +946,8 @@ pub struct VjDeck {
     pub master_fx: Vec<VjEffectSlot>,
     #[serde(default)]
     pub fractal: VjFractalState,
+    #[serde(default)]
+    pub analog_glitch: VjAnalogGlitchState,
     #[serde(default = "default_scenes")]
     pub scenes: Vec<Option<VjSceneSnapshot>>,
     #[serde(default)]
@@ -798,6 +979,7 @@ impl Default for VjDeck {
             layers,
             master_fx: Vec::new(),
             fractal: VjFractalState::default(),
+            analog_glitch: VjAnalogGlitchState::default(),
             scenes: default_scenes(),
             active_scene: None,
             scene_morph_sec: default_scene_morph_sec(),
@@ -907,9 +1089,273 @@ impl VjDeck {
                 params.insert("mix".into(), 0.75);
                 "Neon Edge Glow"
             }
+            "video_interlace" => {
+                params.insert("line_height".into(), 1.0);
+                params.insert("comb_amount".into(), 0.45);
+                params.insert("scanline_skip_prob".into(), 0.0);
+                params.insert("mix".into(), 1.0);
+                "Video Interlace"
+            }
+            "line_sync_disrupt" => {
+                params.insert("hsync_tear".into(), 0.25);
+                params.insert("hsync_shear".into(), 0.0);
+                params.insert("vsync_roll".into(), 0.0);
+                params.insert("frame_collapse".into(), 0.0);
+                params.insert("bit_crush_bits".into(), 8.0);
+                params.insert("posterize_levels".into(), 64.0);
+                params.insert("seed".into(), 1337.0);
+                "Line & Sync Disrupt"
+            }
+            "analog_composite" => {
+                params.insert("bandwidth_14mhz".into(), 0.75);
+                params.insert("dot_crawl".into(), 0.25);
+                params.insert("yc_crosstalk".into(), 0.20);
+                params.insert("chroma_bleed".into(), 0.30);
+                params.insert("burst_phase_deg".into(), 0.0);
+                params.insert("hue_drift".into(), 0.15);
+                params.insert("rgb_split_px".into(), 2.0);
+                params.insert("voltage_fold".into(), 0.0);
+                params.insert("fold_resonance".into(), 0.35);
+                params.insert("loose_sync".into(), 0.15);
+                params.insert("echo_decay".into(), 0.45);
+                params.insert("rescan_feedback".into(), 0.25);
+                params.insert("rescan_zoom".into(), 1.015);
+                params.insert("rescan_rotate_deg".into(), 0.5);
+                params.insert("mix".into(), 1.0);
+                "Analog Composite Signal"
+            }
+            "pixel_sort" => {
+                params.insert("threshold_low".into(), 0.20);
+                params.insert("threshold_high".into(), 0.85);
+                params.insert("max_span_px".into(), 128.0);
+                params.insert("reverse".into(), 0.0);
+                params.insert("mix".into(), 1.0);
+                "Pixel Sort"
+            }
+            "address_scramble" => {
+                params.insert("scramble_amount".into(), 0.40);
+                params.insert("block_size".into(), 16.0);
+                params.insert("xor_mask".into(), 27.0);
+                params.insert("stride_skew".into(), 0.0);
+                params.insert("channel_shift".into(), 0.0);
+                params.insert("seed".into(), 42.0);
+                "Address Scramble"
+            }
+            "datamosh" => {
+                params.insert("amount".into(), 0.65);
+                params.insert("block_size".into(), 16.0);
+                params.insert("mv_warp".into(), 1.50);
+                params.insert("drop_i_frames".into(), 1.0);
+                params.insert("fb_corrupt".into(), 0.20);
+                params.insert("seed".into(), 777.0);
+                "Macroblock Datamosh"
+            }
             _ => "ISF Shader",
         };
         VjEffectSlot { kind: kind.into(), name: name.into(), enabled: true, params, isf_source: String::new() }
+    }
+
+    pub fn to_interlace_config(&self, time_sec: f32) -> VideoInterlaceConfig {
+        let g = &self.analog_glitch;
+        VideoInterlaceConfig {
+            mode: parse_interlace_mode(&g.interlace_mode).unwrap_or(InterlaceMode::FieldWeave),
+            field_order: parse_field_order(&g.interlace_field_order).unwrap_or(FieldOrder::TopFirst),
+            line_height: g.interlace_line_height.clamp(1, 16),
+            comb_amount: g.interlace_comb.clamp(0.0, 1.0),
+            scanline_skip_prob: g.interlace_scanline_skip.clamp(0.0, 1.0),
+            time_sec: if time_sec.is_finite() { time_sec } else { 0.0 },
+            mix: g.interlace_mix.clamp(0.0, 1.0),
+        }
+    }
+
+    pub fn to_line_sync_config(&self, time_sec: f32) -> LineSyncDisruptConfig {
+        let g = &self.analog_glitch;
+        LineSyncDisruptConfig {
+            hsync_tear: g.hsync_tear.clamp(0.0, 1.0),
+            hsync_shear: g.hsync_shear.clamp(-1.0, 1.0),
+            vsync_roll: g.vsync_roll.clamp(-1.0, 1.0),
+            frame_collapse: g.frame_collapse.clamp(0.0, 1.0),
+            bit_crush_bits: g.bit_crush_bits.clamp(1, 8),
+            posterize_levels: g.posterize_levels.clamp(2, 64),
+            time_sec: if time_sec.is_finite() { time_sec } else { 0.0 },
+            seed: g.sync_seed.min(65535),
+        }
+    }
+
+    pub fn to_composite_config(&self, time_sec: f32) -> CompositeSignalConfig {
+        let g = &self.analog_glitch;
+        CompositeSignalConfig {
+            standard: parse_analog_standard(&g.analog_standard).unwrap_or(AnalogStandard::Ntsc358),
+            bandwidth_14mhz: g.bandwidth_14mhz.clamp(0.05, 1.0),
+            dot_crawl: g.dot_crawl.clamp(0.0, 1.0),
+            yc_crosstalk: g.yc_crosstalk.clamp(0.0, 1.0),
+            chroma_bleed: g.chroma_bleed.clamp(0.0, 1.0),
+            burst_phase_deg: g.burst_phase_deg.clamp(-180.0, 180.0),
+            hue_drift: g.hue_drift.clamp(0.0, 1.0),
+            rgb_split_px: g.rgb_split_px.clamp(0.0, 32.0),
+            voltage_fold: g.voltage_fold.clamp(0.0, 1.0),
+            fold_resonance: g.fold_resonance.clamp(0.0, 1.0),
+            loose_sync: g.loose_sync.clamp(0.0, 1.0),
+            echo_decay: g.echo_decay.clamp(0.0, 0.98),
+            rescan_feedback: g.rescan_feedback.clamp(0.0, 0.95),
+            rescan_zoom: g.rescan_zoom.clamp(0.85, 1.15),
+            rescan_rotate_deg: g.rescan_rotate_deg.clamp(-15.0, 15.0),
+            time_sec: if time_sec.is_finite() { time_sec } else { 0.0 },
+            mix: g.analog_mix.clamp(0.0, 1.0),
+        }
+    }
+
+    pub fn to_pixel_sort_config(&self) -> PixelSortConfig {
+        let g = &self.analog_glitch;
+        PixelSortConfig {
+            direction: parse_pixel_sort_direction(&g.pixel_sort_direction).unwrap_or(PixelSortDirection::Horizontal),
+            sort_key: parse_pixel_sort_key(&g.pixel_sort_key).unwrap_or(PixelSortKey::Luminance),
+            threshold_low: g.pixel_sort_low.clamp(0.0, 1.0),
+            threshold_high: g.pixel_sort_high.clamp(0.0, 1.0),
+            max_span_px: g.pixel_sort_max_span.clamp(4, 512),
+            reverse: g.pixel_sort_reverse,
+            mix: g.pixel_sort_mix.clamp(0.0, 1.0),
+        }
+    }
+
+    pub fn to_scramble_config(&self) -> AddressScrambleConfig {
+        let g = &self.analog_glitch;
+        AddressScrambleConfig {
+            scramble_amount: g.scramble_amount.clamp(0.0, 1.0),
+            block_size: g.scramble_block_size.clamp(2, 128),
+            xor_mask: g.scramble_xor_mask.min(65535),
+            stride_skew: g.scramble_stride_skew.clamp(-64, 64),
+            channel_shift: g.scramble_channel_shift.min(3),
+            seed: g.scramble_seed.min(65535),
+        }
+    }
+
+    pub fn to_datamosh_config(&self) -> DatamoshConfig {
+        let g = &self.analog_glitch;
+        DatamoshConfig {
+            amount: g.datamosh_amount.clamp(0.0, 1.0),
+            block_size: g.datamosh_block_size.clamp(4, 32),
+            mv_warp: g.datamosh_mv_warp.clamp(0.0, 4.0),
+            drop_i_frames: g.datamosh_drop_i_frames,
+            fb_corrupt: g.datamosh_fb_corrupt.clamp(0.0, 1.0),
+            seed: g.datamosh_seed.min(65535),
+        }
+    }
+
+    /// Apply enabled [`VjAnalogGlitchState`] stages to a premultiplied linear RGBA frame in
+    /// broadcast signal order: Interlace -> Line/Sync Disrupt -> Pixel Sort -> Address Scramble
+    /// -> Datamosh -> 4-pass Analog Composite.
+    pub fn apply_analog_glitch(&self, img: &mut Image, input: VjGlitchRenderInput<'_>) {
+        let g = &self.analog_glitch;
+        if g.interlace_enabled {
+            let cfg = self.to_interlace_config(input.time_sec);
+            glitch::apply_video_interlace(img, input.second_field, &cfg, input.frame_idx);
+        }
+        if g.sync_enabled {
+            let cfg = self.to_line_sync_config(input.time_sec);
+            glitch::apply_line_sync_disrupt(img, &cfg);
+        }
+        if g.pixel_sort_enabled {
+            let cfg = self.to_pixel_sort_config();
+            glitch::apply_pixel_sort(img, &cfg);
+        }
+        if g.scramble_enabled {
+            let cfg = self.to_scramble_config();
+            glitch::apply_address_scramble(img, &cfg);
+        }
+        if g.datamosh_enabled {
+            let cfg = self.to_datamosh_config();
+            glitch::apply_datamosh(img, input.prev_datamosh, &cfg);
+        }
+        if g.analog_enabled {
+            let cfg = self.to_composite_config(input.time_sec);
+            glitch::apply_analog_composite(img, input.analog_history, input.next_analog_history, &cfg);
+        }
+    }
+}
+
+fn parse_interlace_mode(s: &str) -> Option<InterlaceMode> {
+    match s.trim().to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+        "fieldweave" | "weave" => Some(InterlaceMode::FieldWeave),
+        "oddeveninterleave" | "oddeven" | "interleave" => Some(InterlaceMode::OddEvenInterleave),
+        "combenhance" | "comb" => Some(InterlaceMode::CombEnhance),
+        "scanlineskip" | "skip" => Some(InterlaceMode::ScanlineSkip),
+        _ => None,
+    }
+}
+
+fn canonical_interlace_mode(m: InterlaceMode) -> &'static str {
+    match m {
+        InterlaceMode::FieldWeave => "FieldWeave",
+        InterlaceMode::OddEvenInterleave => "OddEvenInterleave",
+        InterlaceMode::CombEnhance => "CombEnhance",
+        InterlaceMode::ScanlineSkip => "ScanlineSkip",
+    }
+}
+
+fn parse_field_order(s: &str) -> Option<FieldOrder> {
+    match s.trim().to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+        "topfirst" | "tff" | "top" => Some(FieldOrder::TopFirst),
+        "bottomfirst" | "bff" | "bottom" => Some(FieldOrder::BottomFirst),
+        _ => None,
+    }
+}
+
+fn canonical_field_order(o: FieldOrder) -> &'static str {
+    match o {
+        FieldOrder::TopFirst => "TopFirst",
+        FieldOrder::BottomFirst => "BottomFirst",
+    }
+}
+
+fn parse_analog_standard(s: &str) -> Option<AnalogStandard> {
+    match s.trim().to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+        "ntsc" | "ntsc358" | "358" => Some(AnalogStandard::Ntsc358),
+        "pal" | "pal443" | "443" => Some(AnalogStandard::Pal443),
+        _ => None,
+    }
+}
+
+fn canonical_analog_standard(std_kind: AnalogStandard) -> &'static str {
+    match std_kind {
+        AnalogStandard::Ntsc358 => "NTSC_358",
+        AnalogStandard::Pal443 => "PAL_443",
+    }
+}
+
+fn parse_pixel_sort_direction(s: &str) -> Option<PixelSortDirection> {
+    match s.trim().to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+        "horizontal" | "horiz" | "h" => Some(PixelSortDirection::Horizontal),
+        "vertical" | "vert" | "v" => Some(PixelSortDirection::Vertical),
+        "diagonal" | "diag" | "d" => Some(PixelSortDirection::Diagonal),
+        _ => None,
+    }
+}
+
+fn canonical_pixel_sort_direction(d: PixelSortDirection) -> &'static str {
+    match d {
+        PixelSortDirection::Horizontal => "Horizontal",
+        PixelSortDirection::Vertical => "Vertical",
+        PixelSortDirection::Diagonal => "Diagonal",
+    }
+}
+
+fn parse_pixel_sort_key(s: &str) -> Option<PixelSortKey> {
+    match s.trim().to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+        "luminance" | "luma" | "y" => Some(PixelSortKey::Luminance),
+        "hue" | "h" => Some(PixelSortKey::Hue),
+        "saturation" | "sat" | "s" => Some(PixelSortKey::Saturation),
+        "red" | "r" => Some(PixelSortKey::Red),
+        _ => None,
+    }
+}
+
+fn canonical_pixel_sort_key(k: PixelSortKey) -> &'static str {
+    match k {
+        PixelSortKey::Luminance => "Luminance",
+        PixelSortKey::Hue => "Hue",
+        PixelSortKey::Saturation => "Saturation",
+        PixelSortKey::Red => "Red",
     }
 }
 
@@ -1755,6 +2201,249 @@ fn feed_audio_pcm(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+fn clamp_f32(v: f64, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() { (v as f32).clamp(lo, hi) } else { lo }
+}
+
+fn clamp_u32(v: f64, lo: u32, hi: u32) -> u32 {
+    if v.is_finite() { (v.round() as i64).clamp(lo as i64, hi as i64) as u32 } else { lo }
+}
+
+fn set_interlace_fields(g: &mut VjAnalogGlitchState, p: &Value, layer_count: usize) -> Result<()> {
+    const CMD: &str = "vj.setInterlace";
+    if let Some(en) = bool_p(p, "enabled") {
+        g.interlace_enabled = en;
+    }
+    if let Some(m) = str_p(p, "mode") {
+        let parsed = parse_interlace_mode(m).ok_or_else(|| bad(CMD, format!("unknown interlace mode `{m}`")))?;
+        g.interlace_mode = canonical_interlace_mode(parsed).into();
+    }
+    if let Some(fo) = str_p(p, "fieldOrder") {
+        let parsed = parse_field_order(fo).ok_or_else(|| bad(CMD, format!("unknown fieldOrder `{fo}`")))?;
+        g.interlace_field_order = canonical_field_order(parsed).into();
+    }
+    if let Some(lh) = f64_p(p, "lineHeight") {
+        g.interlace_line_height = clamp_u32(lh, 1, 16);
+    }
+    if let Some(raw_sl) = p.get("secondLayer") {
+        if raw_sl.is_null() {
+            g.interlace_second_layer = None;
+        } else if let Some(idx) = raw_sl.as_u64() {
+            let li = idx as usize;
+            if li >= layer_count {
+                return Err(bad(CMD, format!("invalid secondLayer {li}")));
+            }
+            g.interlace_second_layer = Some(li);
+        }
+    }
+    if let Some(v) = f64_p(p, "comb") {
+        g.interlace_comb = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "scanlineSkip") {
+        g.interlace_scanline_skip = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "mix") {
+        g.interlace_mix = clamp_f32(v, 0.0, 1.0);
+    }
+    Ok(())
+}
+
+fn set_sync_fields(g: &mut VjAnalogGlitchState, p: &Value) {
+    if let Some(en) = bool_p(p, "syncEnabled") {
+        g.sync_enabled = en;
+    }
+    if let Some(v) = f64_p(p, "hsyncTear") {
+        g.hsync_tear = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "hsyncShear") {
+        g.hsync_shear = clamp_f32(v, -1.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "vsyncRoll") {
+        g.vsync_roll = clamp_f32(v, -1.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "frameCollapse") {
+        g.frame_collapse = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "bitCrushBits") {
+        g.bit_crush_bits = clamp_u32(v, 1, 8);
+    }
+    if let Some(v) = f64_p(p, "posterizeLevels") {
+        g.posterize_levels = clamp_u32(v, 2, 64);
+    }
+    if let Some(v) = f64_p(p, "syncSeed") {
+        g.sync_seed = clamp_u32(v, 0, 65535);
+    }
+}
+
+fn set_interlace(s: &mut Session, p: &Value) -> Result<Value> {
+    let layer_count = s.vj.layers.len();
+    set_interlace_fields(&mut s.vj.analog_glitch, p, layer_count)?;
+    set_sync_fields(&mut s.vj.analog_glitch, p);
+    Ok(json!({ "analogGlitch": s.vj.analog_glitch }))
+}
+
+fn set_analog_signal_fields(g: &mut VjAnalogGlitchState, p: &Value) -> Result<()> {
+    const CMD: &str = "vj.setAnalogComposite";
+    if let Some(en) = bool_p(p, "enabled") {
+        g.analog_enabled = en;
+    }
+    if let Some(std_str) = str_p(p, "standard") {
+        let parsed = parse_analog_standard(std_str).ok_or_else(|| bad(CMD, format!("unknown analog standard `{std_str}`")))?;
+        g.analog_standard = canonical_analog_standard(parsed).into();
+    }
+    if let Some(v) = f64_p(p, "bandwidth14Mhz") {
+        g.bandwidth_14mhz = clamp_f32(v, 0.05, 1.0);
+    }
+    if let Some(v) = f64_p(p, "dotCrawl") {
+        g.dot_crawl = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "ycCrosstalk") {
+        g.yc_crosstalk = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "chromaBleed") {
+        g.chroma_bleed = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "burstPhaseDeg") {
+        g.burst_phase_deg = clamp_f32(v, -180.0, 180.0);
+    }
+    if let Some(v) = f64_p(p, "hueDrift") {
+        g.hue_drift = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "rgbSplitPx") {
+        g.rgb_split_px = clamp_f32(v, 0.0, 32.0);
+    }
+    Ok(())
+}
+
+fn set_analog_fold_and_feedback_fields(g: &mut VjAnalogGlitchState, p: &Value) {
+    if let Some(v) = f64_p(p, "voltageFold") {
+        g.voltage_fold = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "foldResonance") {
+        g.fold_resonance = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "looseSync") {
+        g.loose_sync = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "echoDecay") {
+        g.echo_decay = clamp_f32(v, 0.0, 0.98);
+    }
+    if let Some(v) = f64_p(p, "rescanFeedback") {
+        g.rescan_feedback = clamp_f32(v, 0.0, 0.95);
+    }
+    if let Some(v) = f64_p(p, "rescanZoom") {
+        g.rescan_zoom = clamp_f32(v, 0.85, 1.15);
+    }
+    if let Some(v) = f64_p(p, "rescanRotateDeg") {
+        g.rescan_rotate_deg = clamp_f32(v, -15.0, 15.0);
+    }
+    if let Some(v) = f64_p(p, "mix") {
+        g.analog_mix = clamp_f32(v, 0.0, 1.0);
+    }
+}
+
+fn set_analog_composite(s: &mut Session, p: &Value) -> Result<Value> {
+    set_analog_signal_fields(&mut s.vj.analog_glitch, p)?;
+    set_analog_fold_and_feedback_fields(&mut s.vj.analog_glitch, p);
+    Ok(json!({ "analogGlitch": s.vj.analog_glitch }))
+}
+
+fn set_pixel_sort_fields(g: &mut VjAnalogGlitchState, p: &Value) -> Result<()> {
+    const CMD: &str = "vj.setGlitch";
+    if let Some(en) = bool_p(p, "pixelSortEnabled") {
+        g.pixel_sort_enabled = en;
+    }
+    if let Some(d) = str_p(p, "pixelSortDirection") {
+        let parsed = parse_pixel_sort_direction(d).ok_or_else(|| bad(CMD, format!("unknown pixelSortDirection `{d}`")))?;
+        g.pixel_sort_direction = canonical_pixel_sort_direction(parsed).into();
+    }
+    if let Some(k) = str_p(p, "pixelSortKey") {
+        let parsed = parse_pixel_sort_key(k).ok_or_else(|| bad(CMD, format!("unknown pixelSortKey `{k}`")))?;
+        g.pixel_sort_key = canonical_pixel_sort_key(parsed).into();
+    }
+    if let Some(v) = f64_p(p, "pixelSortLow") {
+        g.pixel_sort_low = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "pixelSortHigh") {
+        g.pixel_sort_high = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "pixelSortMaxSpan") {
+        g.pixel_sort_max_span = clamp_u32(v, 4, 512);
+    }
+    if let Some(rev) = bool_p(p, "pixelSortReverse") {
+        g.pixel_sort_reverse = rev;
+    }
+    if let Some(v) = f64_p(p, "pixelSortMix") {
+        g.pixel_sort_mix = clamp_f32(v, 0.0, 1.0);
+    }
+    Ok(())
+}
+
+fn set_scramble_fields(g: &mut VjAnalogGlitchState, p: &Value) {
+    if let Some(en) = bool_p(p, "scrambleEnabled") {
+        g.scramble_enabled = en;
+    }
+    if let Some(v) = f64_p(p, "scrambleAmount") {
+        g.scramble_amount = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "scrambleBlockSize") {
+        g.scramble_block_size = clamp_u32(v, 2, 128);
+    }
+    if let Some(v) = f64_p(p, "scrambleXorMask") {
+        g.scramble_xor_mask = clamp_u32(v, 0, 65535);
+    }
+    if let Some(v) = f64_p(p, "scrambleStrideSkew")
+        && v.is_finite()
+    {
+        g.scramble_stride_skew = (v.round() as i64).clamp(-64, 64) as i32;
+    }
+    if let Some(v) = f64_p(p, "scrambleChannelShift") {
+        g.scramble_channel_shift = clamp_u32(v, 0, 3);
+    }
+    if let Some(v) = f64_p(p, "scrambleSeed") {
+        g.scramble_seed = clamp_u32(v, 0, 65535);
+    }
+}
+
+fn set_datamosh_fields(g: &mut VjAnalogGlitchState, p: &Value) {
+    if let Some(en) = bool_p(p, "datamoshEnabled") {
+        g.datamosh_enabled = en;
+    }
+    if let Some(v) = f64_p(p, "datamoshAmount") {
+        g.datamosh_amount = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "datamoshBlockSize") {
+        g.datamosh_block_size = clamp_u32(v, 4, 32);
+    }
+    if let Some(v) = f64_p(p, "datamoshMvWarp") {
+        g.datamosh_mv_warp = clamp_f32(v, 0.0, 4.0);
+    }
+    if let Some(drop_i) = bool_p(p, "datamoshDropIFrames") {
+        g.datamosh_drop_i_frames = drop_i;
+    }
+    if let Some(v) = f64_p(p, "datamoshFbCorrupt") {
+        g.datamosh_fb_corrupt = clamp_f32(v, 0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "datamoshSeed") {
+        g.datamosh_seed = clamp_u32(v, 0, 65535);
+    }
+}
+
+fn set_glitch(s: &mut Session, p: &Value) -> Result<Value> {
+    set_pixel_sort_fields(&mut s.vj.analog_glitch, p)?;
+    set_scramble_fields(&mut s.vj.analog_glitch, p);
+    set_datamosh_fields(&mut s.vj.analog_glitch, p);
+    Ok(json!({ "analogGlitch": s.vj.analog_glitch }))
+}
+
+fn reset_analog_feedback(s: &mut Session, _: &Value) -> Result<Value> {
+    s.vj.analog_glitch.feedback_reset_epoch = s.vj.analog_glitch.feedback_reset_epoch.saturating_add(1);
+    Ok(json!({
+        "reset": true,
+        "feedbackResetEpoch": s.vj.analog_glitch.feedback_reset_epoch,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1812,5 +2501,33 @@ mod tests {
         assert!((ctx.sample(&crate::modulation::ModSource::AudioBand { band: crate::modulation::ModAudioBand::SubBass }) - 0.9).abs() < 1e-6);
         assert!((ctx.sample(&crate::modulation::ModSource::AudioBand { band: crate::modulation::ModAudioBand::Flux }) - 0.6).abs() < 1e-6);
         assert!((ctx.sample(&crate::modulation::ModSource::AudioBand { band: crate::modulation::ModAudioBand::BeatPulse }) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn analog_glitch_state_backwards_compat_and_configs() {
+        // Empty JSON deserializes cleanly with #[serde(default)]
+        let deck: VjDeck = serde_json::from_str("{}").unwrap();
+        assert!(!deck.analog_glitch.analog_enabled);
+        assert_eq!(deck.analog_glitch.feedback_reset_epoch, 0);
+
+        let mut img = Image::filled(16, 16, [0.8, 0.3, 0.2, 1.0]);
+        let mut s = Session::default();
+        s.execute("vj.setInterlace", json!({"enabled": true, "mode": "CombEnhance", "secondLayer": 1, "comb": 0.7, "syncEnabled": true, "hsyncTear": 0.5})).unwrap();
+        s.execute("vj.setAnalogComposite", json!({"enabled": true, "standard": "PAL_443", "voltageFold": 0.4, "rescanFeedback": 0.5})).unwrap();
+        s.execute("vj.setGlitch", json!({"pixelSortEnabled": true, "scrambleEnabled": true, "scrambleStrideSkew": -8, "datamoshEnabled": true})).unwrap();
+        let rst = s.execute("vj.resetAnalogFeedback", json!({})).unwrap();
+        assert_eq!(rst["feedbackResetEpoch"], 1);
+        assert_eq!(s.vj.analog_glitch.interlace_second_layer, Some(1));
+        assert_eq!(s.vj.analog_glitch.scramble_stride_skew, -8);
+
+        let mut next_hist = Image::new(16, 16);
+        s.vj.apply_analog_glitch(&mut img, VjGlitchRenderInput {
+            next_analog_history: Some(&mut next_hist),
+            time_sec: 0.25,
+            frame_idx: 3,
+            ..Default::default()
+        });
+        assert!(img.px.iter().all(|v| v.is_finite()));
+        assert!(next_hist.px.iter().all(|v| v.is_finite()));
     }
 }

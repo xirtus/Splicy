@@ -163,6 +163,7 @@ fn list_skills(_: &mut Session, _: &Value) -> Result<Value> {
             {"slash": "/vj-audio-react", "command": "skills.vjAudioReact", "summary": "Configure multi-band audio-reactive VJ modulation routes & optional baked keyframes"},
             {"slash": "/vj-stem-reactive", "command": "skills.vjStemReactive", "summary": "Route Moan audio stems (drums, bass, vocals, synths) to live VJ parameters"},
             {"slash": "/vj-auto-shorts", "command": "skills.vjAutoShorts", "summary": "Create a 9:16 vertical VJ short (1080x1920) with smart reframe & loudness normalization"},
+            {"slash": "/vj-analog-glitch", "command": "skills.vjAnalogGlitch", "summary": "Configure NTSC/PAL analog composite signal, interlacing, databending & FFT glitch routes"},
             {"slash": "/import-url", "command": "streamtube.importUrl", "summary": "Import a YouTube / StreamTube URL with optional trimming, captions, SponsorBlock markers & timeline placement"},
             {"slash": "/vj-import-url", "command": "streamtube.importToVjPad", "summary": "Import a YouTube / StreamTube URL directly onto a live VJ clip pad with optional loop region"},
         ]

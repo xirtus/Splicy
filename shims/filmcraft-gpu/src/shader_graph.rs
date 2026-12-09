@@ -51,6 +51,47 @@ pub enum GraphNode {
     Invert {
         mix: f32,
     },
+    VideoInterlace {
+        line_height: f32,
+        comb_amount: f32,
+        scanline_skip: f32,
+        mix: f32,
+    },
+    LineSyncDisrupt {
+        hsync_tear: f32,
+        hsync_shear: f32,
+        vsync_roll: f32,
+        frame_collapse: f32,
+        bit_crush_bits: f32,
+        posterize_levels: f32,
+    },
+    /// Single-shader in-register analog YIQ encode/corrupt/decode approximation.
+    /// For full 4-pass neighborhood FIR + temporal feedback, use [`crate::GpuOp::AnalogComposite`].
+    AnalogEncodeCorruptDecode {
+        burst_phase_deg: f32,
+        hue_drift: f32,
+        chroma_bleed: f32,
+        voltage_fold: f32,
+        fold_resonance: f32,
+        loose_sync: f32,
+        rgb_split_px: f32,
+        mix: f32,
+    },
+    PixelSortSpan {
+        threshold_low: f32,
+        threshold_high: f32,
+        max_span_px: f32,
+        reverse: f32,
+        mix: f32,
+    },
+    AddressScramble {
+        scramble_amount: f32,
+        block_size: f32,
+        xor_mask: f32,
+        stride_skew: f32,
+        channel_shift: f32,
+        seed: f32,
+    },
 }
 
 impl GraphNode {
@@ -67,6 +108,11 @@ impl GraphNode {
             Self::LumaKey { .. } => 7,
             Self::Grade { .. } => 8,
             Self::Invert { .. } => 9,
+            Self::VideoInterlace { .. } => 10,
+            Self::LineSyncDisrupt { .. } => 11,
+            Self::AnalogEncodeCorruptDecode { .. } => 12,
+            Self::PixelSortSpan { .. } => 13,
+            Self::AddressScramble { .. } => 14,
         }
     }
 
@@ -88,6 +134,47 @@ impl GraphNode {
                 [[exposure, contrast, saturation, 0.0], [0.0; 4]]
             }
             Self::Invert { mix } => [[mix, 0.0, 0.0, 0.0], [0.0; 4]],
+            Self::VideoInterlace { line_height, comb_amount, scanline_skip, mix } => {
+                [[line_height, comb_amount, scanline_skip, mix], [0.0; 4]]
+            }
+            Self::LineSyncDisrupt {
+                hsync_tear,
+                hsync_shear,
+                vsync_roll,
+                frame_collapse,
+                bit_crush_bits,
+                posterize_levels,
+            } => [
+                [hsync_tear, hsync_shear, vsync_roll, frame_collapse],
+                [bit_crush_bits, posterize_levels, 0.0, 0.0],
+            ],
+            Self::AnalogEncodeCorruptDecode {
+                burst_phase_deg,
+                hue_drift,
+                chroma_bleed,
+                voltage_fold,
+                fold_resonance,
+                loose_sync,
+                rgb_split_px,
+                mix,
+            } => [
+                [burst_phase_deg, hue_drift, chroma_bleed, voltage_fold],
+                [fold_resonance, loose_sync, rgb_split_px, mix],
+            ],
+            Self::PixelSortSpan { threshold_low, threshold_high, max_span_px, reverse, mix } => {
+                [[threshold_low, threshold_high, max_span_px, reverse], [mix, 0.0, 0.0, 0.0]]
+            }
+            Self::AddressScramble {
+                scramble_amount,
+                block_size,
+                xor_mask,
+                stride_skew,
+                channel_shift,
+                seed,
+            } => [
+                [scramble_amount, block_size, xor_mask, stride_skew],
+                [channel_shift, seed, 0.0, 0.0],
+            ],
         }
     }
 }
@@ -181,6 +268,20 @@ fn rotate_hue(rgb: vec3<f32>, angle: f32) -> vec3<f32> {
     let c = cos(angle);
     let sn = sin(angle);
     return rgb * c + cross(k, rgb) * sn + k * dot(k, rgb) * (1.0 - c);
+}
+
+fn hash32(a: u32, b: u32, c: u32) -> f32 {
+    var h = a * 747796405u + b * 2891336453u + c * 277803737u + 277803737u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    h = (h >> 22u) ^ h;
+    return f32(h & 0x00FFFFFFu) / 16777216.0;
+}
+
+fn graph_wavefold(v: f32, gain: f32, res: f32) -> f32 {
+    let x = v * gain * 0.5 + 0.5;
+    let tri = abs((x - floor(x)) * 2.0 - 1.0) * 2.0 - 1.0;
+    let ring = 0.15 * res * sin(v * gain * 3.14159265);
+    return clamp(tri + ring, -1.5, 1.5);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -335,6 +436,197 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let m = clamp(node_params[{p0}u].x, 0.0, 1.0);
         let inv = vec3<f32>(1.0) - color.rgb;
         color = vec4<f32>(mix(color.rgb, inv, m), color.a);
+    }}
+"#
+                    ));
+                }
+                GraphNode::VideoInterlace { .. } => {
+                    s.push_str(&format!(
+                        r#"
+    // Node {i}: VideoInterlace
+    {{
+        let line_h = max(u32(round(clamp(node_params[{p0}u].x, 1.0, 16.0))), 1u);
+        let comb = clamp(node_params[{p0}u].y, 0.0, 1.0);
+        let skip_prob = clamp(node_params[{p0}u].z, 0.0, 1.0);
+        let m = clamp(node_params[{p0}u].w, 0.0, 1.0);
+        if (m > 0.0) {{
+            let band = gid.y / line_h;
+            let odd = (band & 1u) == 1u;
+            let frame_bucket = u32(max(u.time * 30.0, 0.0));
+            if (skip_prob > 0.0 && hash32(band, frame_bucket, 1337u) < skip_prob) {{
+                color = vec4<f32>(mix(color.rgb, vec3<f32>(0.0), m), color.a);
+            }} else if (odd) {{
+                let dx = comb * 4.0 * sin(u.time * 188.49556 + f32(band) * 0.25) / w_f;
+                let alt = sample_src(uv + vec2<f32>(dx, 0.0), u.width, u.height);
+                color = mix(color, alt, m);
+            }}
+        }}
+    }}
+"#
+                    ));
+                }
+                GraphNode::LineSyncDisrupt { .. } => {
+                    s.push_str(&format!(
+                        r#"
+    // Node {i}: LineSyncDisrupt
+    {{
+        let p_a = node_params[{p0}u];
+        let p_b = node_params[{p1}u];
+        let tear = clamp(p_a.x, 0.0, 1.0);
+        let shear = clamp(p_a.y, -1.0, 1.0);
+        let roll = clamp(p_a.z, -1.0, 1.0);
+        let collapse = clamp(p_a.w, 0.0, 1.0);
+        let bits = clamp(round(p_b.x), 1.0, 8.0);
+        let levels = clamp(round(p_b.y), 2.0, 64.0);
+        let dy = uv.y - 0.5;
+        let active_scale = max(1.0 - collapse * 0.92, 0.05);
+        let v_c = select(uv.y, 0.5 + dy / active_scale, collapse > 0.0);
+        let v_r = fract(v_c + roll * (u.time * 0.8 + 0.25));
+        let band = gid.y / 6u;
+        let t_bkt = u32(max(floor(u.time * 24.0), 0.0));
+        let th = hash32(band, t_bkt, 1337u);
+        var tx = 0.0;
+        if (tear > 0.0 && th > 1.0 - tear * 0.65) {{
+            tx = (hash32(band + 97u, t_bkt, 1337u) * 2.0 - 1.0) * tear * 0.35;
+        }}
+        let sx = shear * 0.20 * sin(uv.y * 12.0 + u.time * 5.0);
+        uv = vec2<f32>(fract(uv.x + tx + sx), clamp(v_r, 0.0, 1.0));
+        color = sample_src(uv, u.width, u.height);
+        if (bits < 7.5) {{
+            let st = exp2(bits) - 1.0;
+            color = vec4<f32>(round(color.rgb * st) / st, color.a);
+        }}
+        if (levels < 63.5) {{
+            let st = levels - 1.0;
+            color = vec4<f32>(round(color.rgb * st) / st, color.a);
+        }}
+    }}
+"#
+                    ));
+                }
+                GraphNode::AnalogEncodeCorruptDecode { .. } => {
+                    s.push_str(&format!(
+                        r#"
+    // Node {i}: AnalogEncodeCorruptDecode (single-pass in-register approximation)
+    {{
+        let p_a = node_params[{p0}u];
+        let p_b = node_params[{p1}u];
+        let phase = radians(p_a.x) + clamp(p_a.y, 0.0, 1.0) * 0.85 * sin(f32(gid.y) * 0.08 + u.time * 2.5);
+        let bleed = clamp(p_a.z, 0.0, 1.0);
+        let fold = clamp(p_a.w, 0.0, 1.0);
+        let fold_res = clamp(p_b.x, 0.0, 1.0);
+        let loose = clamp(p_b.y, 0.0, 1.0);
+        let split_uv = clamp(p_b.z, 0.0, 32.0) / w_f;
+        let m = clamp(p_b.w, 0.0, 1.0);
+        if (m > 0.0) {{
+            let jitter = loose * sin(f32(gid.y) * 0.17 + u.time * 11.0) * 8.0 / w_f;
+            let u_j = vec2<f32>(clamp(uv.x + jitter, 0.0, 1.0), uv.y);
+            let r_s = sample_src(u_j + vec2<f32>(split_uv, 0.0), u.width, u.height).r;
+            let g_s = sample_src(u_j, u.width, u.height).g;
+            let b_s = sample_src(u_j - vec2<f32>(split_uv, 0.0), u.width, u.height).b;
+            let rgb_in = vec3<f32>(r_s, g_s, b_s);
+            let y_val = 0.299 * rgb_in.r + 0.587 * rgb_in.g + 0.114 * rgb_in.b;
+            let i_raw = 0.5957 * rgb_in.r - 0.2744 * rgb_in.g - 0.3213 * rgb_in.b;
+            let q_raw = 0.2115 * rgb_in.r - 0.5226 * rgb_in.g + 0.3111 * rgb_in.b;
+            let nbr = sample_src(u_j - vec2<f32>(bleed * 2.0 / w_f, 0.0), u.width, u.height).rgb;
+            let i_n = 0.5957 * nbr.r - 0.2744 * nbr.g - 0.3213 * nbr.b;
+            let q_n = 0.2115 * nbr.r - 0.5226 * nbr.g + 0.3111 * nbr.b;
+            let i_f = mix(i_raw, 0.5 * (i_raw + i_n), bleed);
+            let q_f = mix(q_raw, 0.5 * (q_raw + q_n), bleed);
+            let c_p = cos(phase);
+            let s_p = sin(phase);
+            var yc = y_val;
+            var ic = i_f * c_p - q_f * s_p;
+            var qc = i_f * s_p + q_f * c_p;
+            if (fold > 0.0) {{
+                let gain = 1.0 + fold_res * 3.5 + fold * 2.5;
+                yc = mix(yc, graph_wavefold(yc, gain, fold_res) * 0.5 + 0.5, fold);
+                ic = mix(ic, graph_wavefold(ic, gain, fold_res) * 0.6, fold);
+                qc = mix(qc, graph_wavefold(qc, gain, fold_res) * 0.6, fold);
+            }}
+            let dec = vec3<f32>(
+                yc + 0.9563 * ic + 0.6210 * qc,
+                yc - 0.2721 * ic - 0.6474 * qc,
+                yc - 1.1070 * ic + 1.7046 * qc,
+            );
+            color = vec4<f32>(mix(color.rgb, clamp(dec, vec3<f32>(0.0), vec3<f32>(1.0)), m), color.a);
+        }}
+    }}
+"#
+                    ));
+                }
+                GraphNode::PixelSortSpan { .. } => {
+                    s.push_str(&format!(
+                        r#"
+    // Node {i}: PixelSortSpan (single-shader bounded window rank approximation)
+    {{
+        let p_a = node_params[{p0}u];
+        let p_b = node_params[{p1}u];
+        let lo = min(clamp(p_a.x, 0.0, 1.0), clamp(p_a.y, 0.0, 1.0));
+        let hi = max(clamp(p_a.x, 0.0, 1.0), clamp(p_a.y, 0.0, 1.0));
+        let half_w = i32(clamp(p_a.z, 4.0, 64.0) * 0.25);
+        let rev = p_a.w > 0.5;
+        let m = clamp(p_b.x, 0.0, 1.0);
+        let cur_l = luma709(color.rgb);
+        if (m > 0.0 && cur_l >= lo && cur_l <= hi) {{
+            var best_col = color;
+            var best_l = cur_l;
+            for (var k: i32 = -half_w; k <= half_w; k = k + 1) {{
+                let su = vec2<f32>(clamp(uv.x + f32(k) / w_f, 0.0, 1.0), uv.y);
+                let cand = sample_src(su, u.width, u.height);
+                let cl = luma709(cand.rgb);
+                if (cl >= lo && cl <= hi) {{
+                    let better = select(cl < best_l, cl > best_l, rev);
+                    if (better) {{
+                        best_l = cl;
+                        best_col = cand;
+                    }}
+                }}
+            }}
+            color = mix(color, best_col, m);
+        }}
+    }}
+"#
+                    ));
+                }
+                GraphNode::AddressScramble { .. } => {
+                    s.push_str(&format!(
+                        r#"
+    // Node {i}: AddressScramble
+    {{
+        let p_a = node_params[{p0}u];
+        let p_b = node_params[{p1}u];
+        let amt = clamp(p_a.x, 0.0, 1.0);
+        let bs = max(u32(round(clamp(p_a.y, 2.0, 128.0))), 2u);
+        let xor_m = u32(max(p_a.z, 0.0));
+        let skew = clamp(i32(round(p_a.w)), -64, 64);
+        let ch_shift = u32(max(p_b.x, 0.0)) % 4u;
+        let seed = u32(max(p_b.y, 0.0));
+        let cols = max((u.width + bs - 1u) / bs, 1u);
+        let rows = max((u.height + bs - 1u) / bs, 1u);
+        let total_b = max(cols * rows, 1u);
+        let bx = gid.x / bs;
+        let by = gid.y / bs;
+        var sx = gid.x;
+        var sy = gid.y;
+        if (hash32(bx, by, seed) < amt) {{
+            let dst_blk = ((by * cols + bx) ^ xor_m) % total_b;
+            sx = ((dst_blk % cols) * bs + (gid.x % bs)) % u.width;
+            sy = ((dst_blk / cols) * bs + (gid.y % bs)) % u.height;
+        }}
+        let total_px = i32(u.width * u.height);
+        let raw_addr = i32(sy) * (i32(u.width) + skew) + i32(sx);
+        let rem = raw_addr % total_px;
+        let addr = u32(select(rem, rem + total_px, rem < 0));
+        uv = (vec2<f32>(f32(addr % u.width), f32(addr / u.width)) + vec2<f32>(0.5)) / vec2<f32>(w_f, h_f);
+        color = sample_src(uv, u.width, u.height);
+        if (ch_shift == 1u) {{
+            color = vec4<f32>(color.g, color.b, color.r, color.a);
+        }} else if (ch_shift == 2u) {{
+            color = vec4<f32>(color.b, color.r, color.g, color.a);
+        }} else if (ch_shift == 3u) {{
+            color = vec4<f32>(color.b, color.g, color.r, color.a);
+        }}
     }}
 "#
                     ));
@@ -676,5 +968,105 @@ mod tests {
         let max_v = *full_out.iter().max().unwrap();
         assert!(max_v - min_v > 20, "fused graph output should be non-trivial");
         assert_eq!(comp.effect_graph_cache_len(), 3);
+    }
+
+    #[test]
+    fn effect_graph_compiles_and_executes_analog_and_glitch_nodes_10_to_14() {
+        let g1 = EffectGraph::with_nodes(vec![
+            GraphNode::VideoInterlace { line_height: 2.0, comb_amount: 0.6, scanline_skip: 0.1, mix: 1.0 },
+            GraphNode::LineSyncDisrupt {
+                hsync_tear: 0.3,
+                hsync_shear: 0.1,
+                vsync_roll: 0.2,
+                frame_collapse: 0.0,
+                bit_crush_bits: 5.0,
+                posterize_levels: 16.0,
+            },
+            GraphNode::AnalogEncodeCorruptDecode {
+                burst_phase_deg: 25.0,
+                hue_drift: 0.2,
+                chroma_bleed: 0.4,
+                voltage_fold: 0.25,
+                fold_resonance: 0.4,
+                loose_sync: 0.2,
+                rgb_split_px: 2.0,
+                mix: 1.0,
+            },
+            GraphNode::PixelSortSpan {
+                threshold_low: 0.15,
+                threshold_high: 0.85,
+                max_span_px: 32.0,
+                reverse: 0.0,
+                mix: 1.0,
+            },
+            GraphNode::AddressScramble {
+                scramble_amount: 0.4,
+                block_size: 8.0,
+                xor_mask: 27.0,
+                stride_skew: 4.0,
+                channel_shift: 1.0,
+                seed: 42.0,
+            },
+        ]);
+        let g2 = EffectGraph::with_nodes(vec![
+            GraphNode::VideoInterlace { line_height: 4.0, comb_amount: 0.1, scanline_skip: 0.0, mix: 0.5 },
+            GraphNode::LineSyncDisrupt {
+                hsync_tear: 0.1,
+                hsync_shear: 0.0,
+                vsync_roll: 0.0,
+                frame_collapse: 0.0,
+                bit_crush_bits: 8.0,
+                posterize_levels: 64.0,
+            },
+            GraphNode::AnalogEncodeCorruptDecode {
+                burst_phase_deg: 0.0,
+                hue_drift: 0.0,
+                chroma_bleed: 0.1,
+                voltage_fold: 0.0,
+                fold_resonance: 0.0,
+                loose_sync: 0.0,
+                rgb_split_px: 0.0,
+                mix: 1.0,
+            },
+            GraphNode::PixelSortSpan {
+                threshold_low: 0.2,
+                threshold_high: 0.8,
+                max_span_px: 16.0,
+                reverse: 1.0,
+                mix: 0.8,
+            },
+            GraphNode::AddressScramble {
+                scramble_amount: 0.2,
+                block_size: 16.0,
+                xor_mask: 5.0,
+                stride_skew: 0.0,
+                channel_shift: 0.0,
+                seed: 9.0,
+            },
+        ]);
+        assert_eq!(g1.graph_hash(), g2.graph_hash(), "tags 10..=14 must preserve topology hash invariance");
+        assert_eq!(g1.pack_params().len(), 10, "each node must still pack into 2 vec4<f32>s");
+        let wgsl = g1.compile_wgsl();
+        assert_eq!(wgsl.matches("@compute @workgroup_size(8, 8, 1)").count(), 1);
+
+        let comp = GpuCompositor::probe();
+        if !comp.engine.is_hardware_gpu() {
+            return;
+        }
+        let (w, h) = (32u32, 32u32);
+        let mut src = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                src.push(((x * 255) / (w - 1)) as u8);
+                src.push(((y * 255) / (h - 1)) as u8);
+                src.push(if (x / 4) % 2 == 0 { 220 } else { 40 });
+                src.push(255);
+            }
+        }
+        let out = comp
+            .execute_effect_graph(&src, w, h, 0.5, &g1)
+            .expect("nodes 10..=14 fused graph must compile and run on hardware GPU");
+        assert_eq!(out.len(), src.len());
+        assert_ne!(out, src, "nodes 10..=14 must transform the input frame");
     }
 }

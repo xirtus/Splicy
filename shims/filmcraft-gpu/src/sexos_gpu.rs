@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{GpuBackendKind, GpuInfo, GpuOp};
+use crate::{AnalogStandard, CompositeSignalParams, GpuBackendKind, GpuInfo, GpuOp};
 
 // ---------------------------------------------------------------------------
 // 1. SexOS Kernel ABI Constants (pinned to crates/sex-pdx/src/{dma_lend,sched}.rs)
@@ -397,6 +397,118 @@ impl SexDmaFrameRing {
         self.quarantined_loans += 1;
         Ok(())
     }
+
+    /// Submit a 4-pass zero-copy analog composite pipeline across 5 strictly non-overlapping
+    /// `GLOBAL_VAS` DMA slots (`src`, `scratch_a`, `scratch_b`, `history_prev`, `dst`),
+    /// transitioning all 5 slots atomically from `Free -> Lent` and returning the 4 chained
+    /// `"SXGP"` v1 compute packets.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_analog_chain(
+        &mut self,
+        target: SexGpuTarget,
+        pku_domain_badge: u32,
+        slots: AnalogChainSlots,
+        device_iova_base: u64,
+        base_fence_seq: u64,
+        params: &CompositeSignalParams,
+    ) -> Result<[SexGpuComputePacket; 4], DmaRingError> {
+        if !is_page_aligned(device_iova_base) {
+            return Err(DmaRingError::UnalignedAddress);
+        }
+        let indices = [
+            slots.src_slot,
+            slots.scratch_a_slot,
+            slots.scratch_b_slot,
+            slots.history_prev_slot,
+            slots.dst_slot,
+        ];
+        for (i, &idx) in indices.iter().enumerate() {
+            let slot = self.slots.get(idx).ok_or(DmaRingError::InvalidSlotIndex)?;
+            if slot.state != DmaLoanState::Free {
+                return Err(DmaRingError::InvalidStateTransition);
+            }
+            for &other in &indices[i + 1..] {
+                if idx == other {
+                    return Err(DmaRingError::InvalidStateTransition);
+                }
+            }
+        }
+        if self.active_loans + self.quarantined_loans + 5 > DMA_MAX_LOANS {
+            return Err(DmaRingError::LoanTableFull);
+        }
+        let needed_bytes = self.slot_stride_bytes.saturating_mul(5);
+        if self.lent_bytes.saturating_add(needed_bytes) > DMA_WINDOW_BYTES {
+            return Err(DmaRingError::WindowExhausted);
+        }
+
+        let access = [
+            (slots.src_slot, DMA_DEVICE_READ),
+            (slots.scratch_a_slot, DMA_DEVICE_READ | DMA_DEVICE_WRITE),
+            (slots.scratch_b_slot, DMA_DEVICE_READ | DMA_DEVICE_WRITE),
+            (slots.history_prev_slot, DMA_DEVICE_READ),
+            (slots.dst_slot, DMA_DEVICE_READ | DMA_DEVICE_WRITE),
+        ];
+        for (idx, flags) in access {
+            let iova = device_iova_base
+                .checked_add((idx as u64).saturating_mul(self.slot_stride_bytes))
+                .ok_or(DmaRingError::WindowExhausted)?;
+            self.mark_lent(idx, iova, flags)?;
+        }
+
+        let src_va = self.slots[slots.src_slot].host_va;
+        let scratch_a_va = self.slots[slots.scratch_a_slot].host_va;
+        let scratch_b_va = self.slots[slots.scratch_b_slot].host_va;
+        let history_prev_va = self.slots[slots.history_prev_slot].host_va;
+        let dst_va = self.slots[slots.dst_slot].host_va;
+
+        Ok(SexGpuComputePacket::analog_composite_chain(
+            target,
+            pku_domain_badge,
+            self.width,
+            self.height,
+            src_va,
+            scratch_a_va,
+            scratch_b_va,
+            history_prev_va,
+            dst_va,
+            base_fence_seq,
+            params,
+        ))
+    }
+
+    /// Complete an analog chain DMA batch: returns all 5 loans when the IOMMU TLB flush
+    /// succeeded, or permanently quarantines them (`QuarantinedUncertain`) on timeout/UNCERTAIN.
+    pub fn complete_analog_chain(
+        &mut self,
+        slots: AnalogChainSlots,
+        iommu_flushed: bool,
+    ) -> Result<(), DmaRingError> {
+        let indices = [
+            slots.src_slot,
+            slots.scratch_a_slot,
+            slots.scratch_b_slot,
+            slots.history_prev_slot,
+            slots.dst_slot,
+        ];
+        for idx in indices {
+            if iommu_flushed {
+                let _ = self.return_loan(idx)?;
+            } else {
+                self.mark_uncertain(idx)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Non-overlapping DMA slot indices for a 4-pass [`SexDmaFrameRing::submit_analog_chain`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalogChainSlots {
+    pub src_slot: usize,
+    pub scratch_a_slot: usize,
+    pub scratch_b_slot: usize,
+    pub history_prev_slot: usize,
+    pub dst_slot: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -429,6 +541,11 @@ impl SexGpuTarget {
 /// Packet flags for `SexGpuComputePacket`.
 pub const SXGP_FLAG_ZERO_COPY_GLOBAL_VAS: u8 = 1 << 0;
 pub const SXGP_FLAG_SYNC_FENCE: u8 = 1 << 1;
+pub const SXGP_PASS_INDEX_SHIFT: u8 = 2;
+pub const SXGP_PASS_INDEX_MASK: u8 = 0b11 << 2;
+pub const SXGP_FLAG_PAL_443: u8 = 1 << 4;
+pub const SXGP_FLAG_HAS_HISTORY: u8 = 1 << 5;
+pub const SXGP_FLAG_MULTI_PASS_CONT: u8 = 1 << 6;
 
 /// Errors returned by `SexGpuComputePacket::decode`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -497,6 +614,131 @@ impl SexGpuComputePacket {
             uniforms: [p0, p1, p2, p3, color[0], color[1], color[2], color[3]],
             fence_seq,
         }
+    }
+
+    /// Pass index (`0..=3`) encoded in `flags` bits `2..=3`.
+    pub const fn pass_index(&self) -> u8 {
+        (self.flags & SXGP_PASS_INDEX_MASK) >> SXGP_PASS_INDEX_SHIFT
+    }
+
+    pub const fn is_pal_443(&self) -> bool {
+        (self.flags & SXGP_FLAG_PAL_443) != 0
+    }
+
+    pub const fn has_history(&self) -> bool {
+        (self.flags & SXGP_FLAG_HAS_HISTORY) != 0
+    }
+
+    pub const fn is_multi_pass_cont(&self) -> bool {
+        (self.flags & SXGP_FLAG_MULTI_PASS_CONT) != 0
+    }
+
+    /// Build a 4-packet zero-copy `GLOBAL_VAS` compute chain for the 4-pass analog composite
+    /// pipeline (`op_code = 15`), using strictly non-aliasing virtual addresses and distributing
+    /// all 17 [`CompositeSignalParams`] fields across Passes 1–4.
+    #[allow(clippy::too_many_arguments)]
+    pub fn analog_composite_chain(
+        target: SexGpuTarget,
+        pku_domain_badge: u32,
+        width: u32,
+        height: u32,
+        src_va: u64,
+        scratch_a_va: u64,
+        scratch_b_va: u64,
+        history_prev_va: u64,
+        dst_and_hist_next_va: u64,
+        base_fence_seq: u64,
+        params: &CompositeSignalParams,
+    ) -> [Self; 4] {
+        let is_pal = params.standard == AnalogStandard::Pal443;
+        let sub_mode = u32::from(is_pal);
+        let pal_flag = if is_pal { SXGP_FLAG_PAL_443 } else { 0 };
+        let base_flags = SXGP_FLAG_ZERO_COPY_GLOBAL_VAS | SXGP_FLAG_SYNC_FENCE | pal_flag;
+        let hist_flag = if history_prev_va != 0 { SXGP_FLAG_HAS_HISTORY } else { 0 };
+
+        let p1 = Self {
+            version: SEXGPU_PACKET_VERSION,
+            target,
+            flags: base_flags | SXGP_FLAG_MULTI_PASS_CONT,
+            pku_domain_badge,
+            op_code: 15,
+            sub_mode,
+            width,
+            height,
+            src_a_va: src_va,
+            src_b_va: 0,
+            dst_va: scratch_a_va,
+            uniforms: [params.rgb_split_px, params.time_sec, params.bandwidth_14mhz, 0.0, 0.0, 0.0, 0.0, 0.0],
+            fence_seq: base_fence_seq,
+        };
+
+        let p2 = Self {
+            version: SEXGPU_PACKET_VERSION,
+            target,
+            flags: base_flags | SXGP_FLAG_MULTI_PASS_CONT | (1 << SXGP_PASS_INDEX_SHIFT),
+            pku_domain_badge,
+            op_code: 15,
+            sub_mode,
+            width,
+            height,
+            src_a_va: scratch_a_va,
+            src_b_va: 0,
+            dst_va: scratch_b_va,
+            uniforms: [
+                params.bandwidth_14mhz,
+                params.dot_crawl,
+                params.yc_crosstalk,
+                params.chroma_bleed,
+                params.burst_phase_deg,
+                params.hue_drift,
+                params.voltage_fold,
+                params.fold_resonance,
+            ],
+            fence_seq: base_fence_seq.wrapping_add(1),
+        };
+
+        let p3 = Self {
+            version: SEXGPU_PACKET_VERSION,
+            target,
+            flags: base_flags | SXGP_FLAG_MULTI_PASS_CONT | (2 << SXGP_PASS_INDEX_SHIFT),
+            pku_domain_badge,
+            op_code: 15,
+            sub_mode,
+            width,
+            height,
+            src_a_va: scratch_b_va,
+            src_b_va: 0,
+            dst_va: scratch_a_va,
+            uniforms: [params.loose_sync, params.hue_drift, params.time_sec, params.mix, 0.0, 0.0, 0.0, 0.0],
+            fence_seq: base_fence_seq.wrapping_add(2),
+        };
+
+        let p4 = Self {
+            version: SEXGPU_PACKET_VERSION,
+            target,
+            flags: base_flags | hist_flag | (3 << SXGP_PASS_INDEX_SHIFT),
+            pku_domain_badge,
+            op_code: 15,
+            sub_mode,
+            width,
+            height,
+            src_a_va: scratch_a_va,
+            src_b_va: history_prev_va,
+            dst_va: dst_and_hist_next_va,
+            uniforms: [
+                params.echo_decay,
+                params.rescan_feedback,
+                params.rescan_zoom,
+                params.rescan_rotate_deg.to_radians(),
+                params.mix,
+                params.time_sec,
+                0.0,
+                0.0,
+            ],
+            fence_seq: base_fence_seq.wrapping_add(3),
+        };
+
+        [p1, p2, p3, p4]
     }
 
     /// Encode this packet into its 96-byte wire format with an FNV-1a integrity checksum.
@@ -794,6 +1036,29 @@ impl SexMediaRing {
         self.last_pop_epoch = entry.epoch;
         Ok(Some(entry))
     }
+
+    /// Push a zero-copy descriptor into the ring and record its frame/quantum completion
+    /// against `pacer` (`SYS_SCHED = 104`), returning the deterministic [`PacingVerdict`].
+    pub fn push_paced(
+        &mut self,
+        pacer: &mut SexRtPacer,
+        entry: MediaRingEntry,
+        elapsed_us: u64,
+    ) -> Result<PacingVerdict, MediaRingError> {
+        self.push(entry)?;
+        Ok(pacer.record_completion(elapsed_us))
+    }
+}
+
+/// Enqueue a zero-copy `GLOBAL_VAS` frame descriptor into [`SexMediaRing`] and record its
+/// completion against [`SexRtPacer`].
+pub fn enqueue_paced_frame(
+    ring: &mut SexMediaRing,
+    pacer: &mut SexRtPacer,
+    entry: MediaRingEntry,
+    elapsed_us: u64,
+) -> Result<PacingVerdict, MediaRingError> {
+    ring.push_paced(pacer, entry, elapsed_us)
 }
 
 // ---------------------------------------------------------------------------
@@ -1166,5 +1431,168 @@ mod tests {
     fn probe_sexos_gpu_returns_valid_info() {
         let info = probe_sexos_gpu();
         assert!(info.max_texture_dim >= 8192);
+    }
+
+    #[test]
+    fn analog_composite_chain_packets_preserve_96b_wire_and_non_aliasing_vas() {
+        let params = CompositeSignalParams {
+            standard: AnalogStandard::Pal443,
+            bandwidth_14mhz: 0.65,
+            dot_crawl: 0.30,
+            yc_crosstalk: 0.25,
+            chroma_bleed: 0.40,
+            burst_phase_deg: 22.5,
+            hue_drift: 0.18,
+            rgb_split_px: 3.5,
+            voltage_fold: 0.35,
+            fold_resonance: 0.50,
+            loose_sync: 0.20,
+            echo_decay: 0.55,
+            rescan_feedback: 0.35,
+            rescan_zoom: 1.025,
+            rescan_rotate_deg: -1.5,
+            time_sec: 2.25,
+            mix: 0.90,
+        };
+        let src_va = 0x0000_4000_0000_0000;
+        let scratch_a_va = 0x0000_4000_0200_0000;
+        let scratch_b_va = 0x0000_4000_0400_0000;
+        let hist_prev_va = 0x0000_4000_0600_0000;
+        let dst_va = 0x0000_4000_0800_0000;
+
+        let chain = SexGpuComputePacket::analog_composite_chain(
+            SexGpuTarget::NvidiaQmd,
+            7,
+            1920,
+            1080,
+            src_va,
+            scratch_a_va,
+            scratch_b_va,
+            hist_prev_va,
+            dst_va,
+            100,
+            &params,
+        );
+
+        for (i, pkt) in chain.iter().enumerate() {
+            let wire = pkt.encode();
+            assert_eq!(wire.len(), SEXGPU_PACKET_BYTES);
+            let decoded = SexGpuComputePacket::decode(&wire).expect("chain packet must decode");
+            assert_eq!(decoded, *pkt);
+            assert_eq!(decoded.op_code, 15);
+            assert_eq!(decoded.sub_mode, 1);
+            assert_eq!(decoded.pass_index() as usize, i);
+            assert!(decoded.is_pal_443());
+            assert_eq!(decoded.fence_seq, 100 + i as u64);
+            assert_ne!(decoded.src_a_va, decoded.dst_va, "pass {i} must not alias src_a and dst");
+            assert_ne!(decoded.src_b_va, decoded.dst_va, "pass {i} must not alias src_b and dst");
+        }
+
+        assert_eq!((chain[0].src_a_va, chain[0].dst_va), (src_va, scratch_a_va));
+        assert!(chain[0].is_multi_pass_cont());
+        assert_eq!((chain[1].src_a_va, chain[1].dst_va), (scratch_a_va, scratch_b_va));
+        assert!(chain[1].is_multi_pass_cont());
+        assert_eq!((chain[2].src_a_va, chain[2].dst_va), (scratch_b_va, scratch_a_va));
+        assert!(chain[2].is_multi_pass_cont());
+        assert_eq!((chain[3].src_a_va, chain[3].src_b_va, chain[3].dst_va), (scratch_a_va, hist_prev_va, dst_va));
+        assert!(chain[3].has_history());
+        assert!(!chain[3].is_multi_pass_cont());
+        assert_eq!(chain[1].uniforms[4], 22.5);
+        assert_eq!(chain[3].uniforms[0], 0.55);
+    }
+
+    #[test]
+    fn dma_ring_submit_analog_chain_enforces_non_overlap_and_quarantine() {
+        let base_va = 0x0000_5000_0000_0000u64;
+        let iova_base = 0x0000_0001_0000_0000u64;
+        let mut ring = SexDmaFrameRing::new(1280, 720, FramePixelFormat::Rgba8, 16, base_va, Some(8))
+            .expect("720p RGBA8 ring should fit 8 slots");
+
+        // Overlapping slot indices must be rejected without mutating ring state.
+        let bad_slots = AnalogChainSlots {
+            src_slot: 0,
+            scratch_a_slot: 1,
+            scratch_b_slot: 1,
+            history_prev_slot: 2,
+            dst_slot: 3,
+        };
+        assert_eq!(
+            ring.submit_analog_chain(
+                SexGpuTarget::AmdPm4,
+                3,
+                bad_slots,
+                iova_base,
+                1,
+                &CompositeSignalParams::default(),
+            )
+            .unwrap_err(),
+            DmaRingError::InvalidStateTransition
+        );
+        assert_eq!(ring.active_loans(), 0);
+
+        let slots = AnalogChainSlots {
+            src_slot: 0,
+            scratch_a_slot: 1,
+            scratch_b_slot: 2,
+            history_prev_slot: 3,
+            dst_slot: 4,
+        };
+        let pkts = ring
+            .submit_analog_chain(
+                SexGpuTarget::AmdPm4,
+                3,
+                slots,
+                iova_base,
+                50,
+                &CompositeSignalParams::default(),
+            )
+            .expect("non-overlapping 5-slot chain should lend cleanly");
+        assert_eq!(ring.active_loans(), 5);
+        assert_eq!(pkts[3].fence_seq, 53);
+        for idx in [0, 1, 2, 3, 4] {
+            assert_eq!(ring.slots()[idx].state, DmaLoanState::Lent);
+        }
+
+        // Clean return restores all 5 slots to Free.
+        ring.complete_analog_chain(slots, true).unwrap();
+        assert_eq!(ring.active_loans(), 0);
+        assert_eq!(ring.lent_bytes(), 0);
+
+        // Unconfirmed return quarantines permanently.
+        let _ = ring
+            .submit_analog_chain(
+                SexGpuTarget::IntelBlit,
+                3,
+                slots,
+                iova_base,
+                60,
+                &CompositeSignalParams::default(),
+            )
+            .unwrap();
+        ring.complete_analog_chain(slots, false).unwrap();
+        assert_eq!(ring.active_loans(), 0);
+        assert_eq!(ring.quarantined_loans(), 5);
+        assert_eq!(ring.slots()[0].state, DmaLoanState::QuarantinedUncertain);
+    }
+
+    #[test]
+    fn enqueue_paced_frame_records_rt_pacer_verdict() {
+        let mut ring = SexMediaRing::new(4).unwrap();
+        let mut pacer = SexRtPacer::new(RtCadence::Video60, 2_000);
+        let e0 = MediaRingEntry {
+            buffer_va: 0x1000_0000,
+            byte_len: 1920 * 1080 * 4,
+            pku_cap_slot: 4,
+            kind: MediaPayloadKind::VideoFrame,
+            flags: 0,
+            sender_domain: 1,
+            sequence: 0,
+            epoch: 1,
+            pts_ns: 0,
+        };
+        let v = enqueue_paced_frame(&mut ring, &mut pacer, e0, 3_500).unwrap();
+        assert_eq!(v, PacingVerdict::OnTime { slack_us: 13_167 });
+        assert_eq!(ring.len(), 1);
+        assert_eq!(pacer.on_time_ticks, 1);
     }
 }

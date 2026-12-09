@@ -11,12 +11,15 @@ use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
 use filmcraft_render::image::Image;
+use filmcraft_render::vfx::glitch::CompositeSignalConfig;
 
+use crate::analog_pipeline::AnalogPipelineState;
 use crate::pool::VramPool;
 use crate::{GpuBackendKind, GpuInfo, GpuOp, MegakernelGrade, infer_lut_cube_size};
 
 const SHADER_WGSL: &str = include_str!("shaders/vj_fx.wgsl");
 const MEGAKERNEL_WGSL: &str = include_str!("shaders/megakernel.wgsl");
+const GLITCH_COMPUTE_WGSL: &str = include_str!("shaders/glitch_compute.wgsl");
 
 const FLAG_LIMITED_RANGE: u32 = 1 << 0;
 const FLAG_LUT3D: u32 = 1 << 1;
@@ -104,7 +107,15 @@ pub struct WgpuEngine {
     bgl: wgpu::BindGroupLayout,
     mega_pipeline: wgpu::ComputePipeline,
     mega_bgl: wgpu::BindGroupLayout,
+    interlace_pipeline: wgpu::ComputePipeline,
+    line_sync_pipeline: wgpu::ComputePipeline,
+    pixel_sort_pipeline: wgpu::ComputePipeline,
+    address_scramble_pipeline: wgpu::ComputePipeline,
+    datamosh_pipeline: wgpu::ComputePipeline,
+    feedback_rescan_pipeline: wgpu::ComputePipeline,
+    analog_pipeline: AnalogPipelineState,
     pool: VramPool,
+    interlace_frame_idx: u64,
     pub info: GpuInfo,
     pub dispatches: u64,
 }
@@ -219,6 +230,31 @@ impl WgpuEngine {
             cache: None,
         });
 
+        // 3. Glitch / Interlace / Databending compute pipelines (sharing `bgl`)
+        let glitch_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("splicy_glitch_compute.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(GLITCH_COMPUTE_WGSL.into()),
+        });
+        let make_glitch_pipe = |label: &str, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                module: &glitch_shader,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            })
+        };
+        let interlace_pipeline = make_glitch_pipe("splicy_interlace_pipeline", "cs_video_interlace");
+        let line_sync_pipeline = make_glitch_pipe("splicy_line_sync_pipeline", "cs_line_sync_disrupt");
+        let pixel_sort_pipeline = make_glitch_pipe("splicy_pixel_sort_pipeline", "cs_pixel_sort");
+        let address_scramble_pipeline = make_glitch_pipe("splicy_address_scramble_pipeline", "cs_address_scramble");
+        let datamosh_pipeline = make_glitch_pipe("splicy_datamosh_pipeline", "cs_datamosh");
+        let feedback_rescan_pipeline = make_glitch_pipe("splicy_feedback_rescan_pipeline", "cs_feedback_rescan");
+
+        // 4. 4-pass Analog Composite Signal pipeline
+        let analog_pipeline = AnalogPipelineState::new(&device);
+
         let backend = match raw.backend {
             wgpu::Backend::Metal => GpuBackendKind::Metal,
             wgpu::Backend::Vulkan => GpuBackendKind::Vulkan,
@@ -242,7 +278,15 @@ impl WgpuEngine {
             bgl,
             mega_pipeline,
             mega_bgl,
+            interlace_pipeline,
+            line_sync_pipeline,
+            pixel_sort_pipeline,
+            address_scramble_pipeline,
+            datamosh_pipeline,
+            feedback_rescan_pipeline,
+            analog_pipeline,
             pool: VramPool::new(),
+            interlace_frame_idx: 0,
             info,
             dispatches: 0,
         })
@@ -264,18 +308,73 @@ impl WgpuEngine {
         &self.queue
     }
 
+    pub fn reset_analog_history(&mut self) {
+        self.pool.reset_analog_history();
+    }
+
+    pub fn reset_datamosh_history(&mut self) {
+        self.pool.reset_datamosh_history();
+    }
+
+    pub fn reset_prev_interlace(&mut self) {
+        self.pool.reset_prev_interlace();
+        self.interlace_frame_idx = 0;
+    }
+
+    /// Execute the 4-pass physical analog composite signal pipeline (`analog_composite.wgsl`),
+    /// reusing persistent [`VramPool`] intermediate and ping-pong history buffers.
+    pub fn run_analog_composite(&mut self, src: &Image, params: &CompositeSignalConfig) -> Option<Image> {
+        let (img, passes) = self.analog_pipeline.execute(&self.device, &self.queue, &mut self.pool, src, params)?;
+        self.dispatches += passes;
+        Some(img)
+    }
+
     /// Execute a GPU compute pass (`GpuOp`) on `src_a` (and optional `src_b` for blend compositing),
     /// reusing persistent VRAM buffers from [`VramPool`].
     pub fn run_op(&mut self, src_a: &Image, src_b: Option<&Image>, op: GpuOp) -> Option<Image> {
         if src_a.w == 0 || src_a.h == 0 {
             return Some(src_a.clone());
         }
+        if let GpuOp::AnalogComposite(params) = op {
+            return self.run_analog_composite(src_a, &params);
+        }
+
         let w = src_a.w as u32;
         let h = src_a.h as u32;
-        let byte_len = std::mem::size_of_val(src_a.px.as_slice()) as u64;
+        let pixel_count = src_a.w.checked_mul(src_a.h)?;
+        let byte_len = pixel_count.checked_mul(4)?.checked_mul(std::mem::size_of::<f32>())? as u64;
+        if src_a.px.len() < pixel_count * 4 {
+            return None;
+        }
+        let src_a_bytes = bytemuck::cast_slice(&src_a.px[..pixel_count * 4]);
         let uniform_len = std::mem::size_of::<UniformParams>() as u64;
 
-        let (op_id, mode, p0, p1, p2, p3, c) = op.to_uniforms();
+        let (op_id, mode, p0, p1, p2, p3, mut c) = op.to_uniforms();
+
+        self.pool.ensure_uniform(&self.device, uniform_len);
+        self.pool.ensure_src_a(&self.device, byte_len);
+        self.pool.ensure_src_b(&self.device, byte_len);
+        self.pool.ensure_dst(&self.device, byte_len);
+        self.pool.ensure_readback(&self.device, byte_len);
+
+        let has_matching_b = src_b.is_some_and(|b| b.w == src_a.w && b.h == src_a.h && b.px.len() >= pixel_count * 4);
+        match op {
+            GpuOp::VideoInterlace { .. } => {
+                self.pool.ensure_prev_interlace(&self.device, byte_len, w, h);
+                c[0] = self.interlace_frame_idx as f32;
+                c[1] = if has_matching_b || self.pool.is_prev_interlace_populated() { 1.0 } else { 0.0 };
+            }
+            GpuOp::Datamosh { .. } => {
+                self.pool.ensure_history_datamosh(&self.device, byte_len, w, h);
+                c[0] = if has_matching_b || self.pool.is_datamosh_history_populated() { 1.0 } else { 0.0 };
+            }
+            GpuOp::FeedbackRescan { .. } => {
+                self.pool.ensure_history_analog(&self.device, byte_len, w, h);
+                c[0] = if self.pool.is_analog_history_populated() { 1.0 } else { 0.0 };
+            }
+            _ => {}
+        }
+
         let params = UniformParams {
             width: w,
             height: h,
@@ -291,26 +390,32 @@ impl WgpuEngine {
             c3: c[3],
         };
 
-        let b_slice: &[f32] = match src_b {
-            Some(b) if b.w == src_a.w && b.h == src_a.h => &b.px,
-            _ => &src_a.px,
-        };
-
-        self.pool.ensure_uniform(&self.device, uniform_len);
-        self.pool.ensure_src_a(&self.device, byte_len);
-        self.pool.ensure_src_b(&self.device, byte_len);
-        self.pool.ensure_dst(&self.device, byte_len);
-        self.pool.ensure_readback(&self.device, byte_len);
-
         let u_buf = self.pool.uniform()?;
         let a_buf = self.pool.src_a()?;
-        let b_buf = self.pool.src_b()?;
+        let pool_b_buf = self.pool.src_b()?;
         let dst_buf = self.pool.dst()?;
         let readback = self.pool.readback()?;
 
         self.queue.write_buffer(u_buf, 0, bytemuck::bytes_of(&params));
-        self.queue.write_buffer(a_buf, 0, bytemuck::cast_slice(&src_a.px));
-        self.queue.write_buffer(b_buf, 0, bytemuck::cast_slice(b_slice));
+        self.queue.write_buffer(a_buf, 0, src_a_bytes);
+
+        let b_binding_buf: &wgpu::Buffer = match op {
+            GpuOp::VideoInterlace { .. } if !has_matching_b && self.pool.is_prev_interlace_populated() => {
+                self.pool.prev_interlace()?
+            }
+            GpuOp::Datamosh { .. } if !has_matching_b && self.pool.is_datamosh_history_populated() => {
+                self.pool.history_datamosh()?
+            }
+            GpuOp::FeedbackRescan { .. } => self.pool.history_analog_pair()?.0,
+            _ => {
+                let b_slice: &[f32] = match src_b {
+                    Some(b) if has_matching_b => &b.px[..pixel_count * 4],
+                    _ => &src_a.px[..pixel_count * 4],
+                };
+                self.queue.write_buffer(pool_b_buf, 0, bytemuck::cast_slice(b_slice));
+                pool_b_buf
+            }
+        };
 
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("splicy_bg"),
@@ -325,10 +430,27 @@ impl WgpuEngine {
                     }),
                 },
                 wgpu::BindGroupEntry { binding: 1, resource: a_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: b_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: b_binding_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: dst_buf.as_entire_binding() },
             ],
         });
+
+        let (pipeline_ref, wg_x, wg_y) = match op {
+            GpuOp::VideoInterlace { .. } => (&self.interlace_pipeline, w.div_ceil(16), h.div_ceil(16)),
+            GpuOp::LineSyncDisrupt { .. } => (&self.line_sync_pipeline, w.div_ceil(16), h.div_ceil(16)),
+            GpuOp::PixelSort { direction, .. } => {
+                let num_lines = match direction {
+                    1 => w,
+                    2 => w + h - 1,
+                    _ => h,
+                };
+                (&self.pixel_sort_pipeline, num_lines.div_ceil(64), 1)
+            }
+            GpuOp::AddressScramble { .. } => (&self.address_scramble_pipeline, w.div_ceil(16), h.div_ceil(16)),
+            GpuOp::Datamosh { .. } => (&self.datamosh_pipeline, w.div_ceil(16), h.div_ceil(16)),
+            GpuOp::FeedbackRescan { .. } => (&self.feedback_rescan_pipeline, w.div_ceil(16), h.div_ceil(16)),
+            _ => (&self.pipeline, w.div_ceil(16), h.div_ceil(16)),
+        };
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("splicy_gpu_enc"),
@@ -338,14 +460,48 @@ impl WgpuEngine {
                 label: Some("splicy_vj_fx_pass"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(pipeline_ref);
             pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(w.div_ceil(16), h.div_ceil(16), 1);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
         }
+
+        match op {
+            GpuOp::VideoInterlace { .. } => {
+                if let Some(prev_buf) = self.pool.prev_interlace() {
+                    enc.copy_buffer_to_buffer(a_buf, 0, prev_buf, 0, byte_len);
+                }
+            }
+            GpuOp::Datamosh { amount, drop_i_frames, .. } => {
+                if let Some(hist_buf) = self.pool.history_datamosh() {
+                    let src_hist = if drop_i_frames && amount > 0.0 { dst_buf } else { a_buf };
+                    enc.copy_buffer_to_buffer(src_hist, 0, hist_buf, 0, byte_len);
+                }
+            }
+            GpuOp::FeedbackRescan { .. } => {
+                if let Some((_, hist_write)) = self.pool.history_analog_pair() {
+                    enc.copy_buffer_to_buffer(dst_buf, 0, hist_write, 0, byte_len);
+                }
+            }
+            _ => {}
+        }
+
         enc.copy_buffer_to_buffer(dst_buf, 0, readback, 0, byte_len);
         self.queue.submit(Some(enc.finish()));
 
         let px = self.readback_f32(readback, byte_len)?;
+        match op {
+            GpuOp::VideoInterlace { .. } => {
+                self.pool.mark_prev_interlace_populated();
+                self.interlace_frame_idx = self.interlace_frame_idx.wrapping_add(1);
+            }
+            GpuOp::Datamosh { .. } => {
+                self.pool.mark_datamosh_history_populated();
+            }
+            GpuOp::FeedbackRescan { .. } => {
+                self.pool.flip_analog_history();
+            }
+            _ => {}
+        }
         self.dispatches += 1;
         Some(Image { w: src_a.w, h: src_a.h, px })
     }

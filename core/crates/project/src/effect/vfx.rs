@@ -1171,6 +1171,100 @@ fn vj_effects() -> Vec<EffectDef> {
                 ch("palette", "Palette", &["Thermal IR", "Acid Neon", "Vaporwave", "CRT Phosphor"], 1),
             ],
         ),
+        video(
+            "video_interlace",
+            "Video Interlace",
+            DISTORT,
+            vec![
+                ch("mode", "Mode", &["FieldWeave", "OddEvenInterleave", "CombEnhance", "ScanlineSkip"], 0),
+                ch("field_order", "Field Order", &["TopFirst", "BottomFirst"], 0),
+                ch("second_track", "Second Track", TRACK_CHOICES, 0),
+                fs("line_height", "Line Height", 1.0, (1.0, 16.0), (1.0, 16.0), "px", 0),
+                fs("temporal_offset_frames", "Temporal Offset", 1.0, (1.0, 4.0), (1.0, 4.0), "frames", 0),
+                fs("comb_amount", "Comb Amount", 0.45, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("scanline_skip_prob", "Scanline Skip", 0.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("mix", "Mix", 1.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+            ],
+        ),
+        video(
+            "line_sync_disrupt",
+            "Line & Sync Disrupt",
+            DISTORT,
+            vec![
+                fs("hsync_tear", "H-Sync Tear", 0.25, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("hsync_shear", "H-Sync Shear", 0.0, (-1.0, 1.0), (-1.0, 1.0), "", 2),
+                fs("vsync_roll", "V-Sync Roll", 0.0, (-1.0, 1.0), (-1.0, 1.0), "", 2),
+                fs("frame_collapse", "Frame Collapse", 0.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("bit_crush_bits", "Bit Crush", 8.0, (1.0, 8.0), (1.0, 8.0), "bits", 0),
+                fs("posterize_levels", "Posterize Levels", 64.0, (2.0, 64.0), (2.0, 64.0), "", 0),
+                fs("time_sec", "Time", 0.0, (0.0, 10000.0), (0.0, 100.0), "s", 2),
+                fs("seed", "Seed", 1337.0, (0.0, 65535.0), (0.0, 65535.0), "", 0),
+            ],
+        ),
+        video(
+            "analog_composite",
+            "Analog Composite Signal",
+            STYLIZE,
+            vec![
+                ch("standard", "TV Standard", &["NTSC_358", "PAL_443"], 0),
+                fs("bandwidth_14mhz", "14.3 MHz Bandwidth", 0.75, (0.05, 1.0), (0.05, 1.0), "", 2),
+                fs("dot_crawl", "Dot Crawl", 0.25, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("yc_crosstalk", "Y/C Crosstalk", 0.20, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("chroma_bleed", "Chroma Bleed", 0.30, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("burst_phase_deg", "Color-Burst Phase", 0.0, (-180.0, 180.0), (-180.0, 180.0), "°", 1),
+                fs("hue_drift", "Hue Drift", 0.15, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("rgb_split_px", "RGB Gun Split", 2.0, (0.0, 32.0), (0.0, 32.0), "px", 1),
+                fs("voltage_fold", "Voltage Fold", 0.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("fold_resonance", "Fold Resonance", 0.35, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("loose_sync", "Loose Sync", 0.15, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("echo_decay", "Echo Decay", 0.45, (0.0, 0.98), (0.0, 0.98), "", 2),
+                fs("rescan_feedback", "Rescan Feedback", 0.25, (0.0, 0.95), (0.0, 0.95), "", 2),
+                fs("rescan_zoom", "Rescan Zoom", 1.015, (0.85, 1.15), (0.85, 1.15), "", 3),
+                fs("rescan_rotate_deg", "Rescan Rotate", 0.5, (-15.0, 15.0), (-15.0, 15.0), "°", 1),
+                fs("time_sec", "Time", 0.0, (0.0, 10000.0), (0.0, 100.0), "s", 2),
+                fs("mix", "Mix", 1.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+            ],
+        ),
+        video(
+            "pixel_sort",
+            "Pixel Sort",
+            STYLIZE,
+            vec![
+                ch("direction", "Direction", &["Horizontal", "Vertical", "Diagonal"], 0),
+                ch("sort_key", "Sort Key", &["Luminance", "Hue", "Saturation", "Red"], 0),
+                fs("threshold_low", "Threshold Low", 0.20, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("threshold_high", "Threshold High", 0.85, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("max_span_px", "Max Span", 128.0, (4.0, 512.0), (4.0, 512.0), "px", 0),
+                b("reverse", "Reverse", false),
+                fs("mix", "Mix", 1.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+            ],
+        ),
+        video(
+            "address_scramble",
+            "Address Scramble",
+            DISTORT,
+            vec![
+                fs("scramble_amount", "Scramble Amount", 0.40, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("block_size", "Block Size", 16.0, (2.0, 128.0), (2.0, 128.0), "px", 0),
+                fs("xor_mask", "XOR Mask", 27.0, (0.0, 65535.0), (0.0, 65535.0), "", 0),
+                fs("stride_skew", "Stride Skew", 0.0, (-64.0, 64.0), (-64.0, 64.0), "px", 0),
+                fs("channel_shift", "Channel Shift", 0.0, (0.0, 3.0), (0.0, 3.0), "", 0),
+                fs("seed", "Seed", 42.0, (0.0, 65535.0), (0.0, 65535.0), "", 0),
+            ],
+        ),
+        video(
+            "datamosh",
+            "Macroblock Datamosh",
+            DISTORT,
+            vec![
+                fs("amount", "Amount", 0.65, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("block_size", "Block Size", 16.0, (4.0, 32.0), (4.0, 32.0), "px", 0),
+                fs("mv_warp", "Motion Vector Warp", 1.50, (0.0, 4.0), (0.0, 4.0), "", 2),
+                b("drop_i_frames", "Drop I-Frames", true),
+                fs("fb_corrupt", "Framebuffer Corrupt", 0.20, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("seed", "Seed", 777.0, (0.0, 65535.0), (0.0, 65535.0), "", 0),
+            ],
+        ),
     ]
 }
 
@@ -1321,6 +1415,12 @@ pub(super) fn apply_badges(v: &mut [EffectDef]) {
                 | "rutt_etra"
                 | "lzx_colorize"
                 | "lzx_plasma"
+                | "video_interlace"
+                | "line_sync_disrupt"
+                | "analog_composite"
+                | "pixel_sort"
+                | "address_scramble"
+                | "datamosh"
         ) || folder == "Lights & Glows";
         let yuv = matches!(id, "proc_amp" | "lumetri" | "video_limiter" | "black_white" | "alpha_adjust" | "luma_key" | "track_matte");
         let accel = match e.category.first().copied() {
@@ -1453,6 +1553,12 @@ mod tests {
             "rutt_etra",
             "lzx_colorize",
             "lzx_plasma",
+            "video_interlace",
+            "line_sync_disrupt",
+            "analog_composite",
+            "pixel_sort",
+            "address_scramble",
+            "datamosh",
         ];
         for d in effect_defs().iter().filter(|d| d.kind == EffectKind::Video && d.category.first() == Some(&"Video Effects")) {
             let f = d.category[1];

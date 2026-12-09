@@ -4,7 +4,7 @@
 //! BPM Tap Tempo, Master Blackout/Strobe/Freeze, and Live Augmentation FX Rack.
 
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
-use filmcraft_engine::vj::{FRACTAL_WORLDS, VjBlendMode, VjBus};
+use filmcraft_engine::vj::{FRACTAL_WORLDS, VjAnalogGlitchState, VjBlendMode, VjBus};
 use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
@@ -316,6 +316,12 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 ("pixelate", "+ Pixelate"),
                 ("strobe", "+ Strobe"),
                 ("edge_glow", "+ Edge Glow"),
+                ("video_interlace", "+ Interlace"),
+                ("line_sync_disrupt", "+ Line/Sync"),
+                ("analog_composite", "+ Analog"),
+                ("pixel_sort", "+ Pixel Sort"),
+                ("address_scramble", "+ Scramble"),
+                ("datamosh", "+ Datamosh"),
             ] {
                 if ui.small_button(label).clicked() {
                     actions.push(("vj.addEffect".into(), json!({"kind": kind})));
@@ -330,14 +336,21 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     ui.label(egui::RichText::new(format!("#{} {}", idx + 1, fx.name)).font(Tokens::semibold(11.0)).color(t.accent));
                     for (k, &v) in &fx.params {
                         let mut val = v;
-                        let max = if k.contains("deg") { 360.0 } else if k.contains("px") || k.contains("size") || k.contains("segments") { 32.0 } else { 1.0 };
-                        if ui.add(egui::Slider::new(&mut val, 0.0..=max).text(k)).changed() {
+                        let range = vj_fx_param_range(k);
+                        if ui.add(egui::Slider::new(&mut val, range).text(k)).changed() {
                             actions.push(("vj.setEffectParam".into(), json!({"index": idx, "param": k, "value": val})));
                         }
                     }
                 });
             }
         }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        // ---- Analog Composite, Interlacing & Digital Glitch Rig
+        show_analog_glitch_controls(ui, &t, &deck.analog_glitch, &mut actions);
 
         ui.add_space(8.0);
         ui.separator();
@@ -433,5 +446,177 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         if let Err(e) = app.session.execute(&cmd, p) {
             app.ui.status = e.to_string();
         }
+    }
+}
+
+/// Physical parameter slider bounds for VJ Master/Layer FX slots (`SPEC.md` §2.3.D).
+pub fn vj_fx_param_range(param_name: &str) -> std::ops::RangeInclusive<f32> {
+    match param_name {
+        "burst_phase_deg" => -180.0..=180.0,
+        "rescan_rotate_deg" => -15.0..=15.0,
+        "hsync_shear" | "vsync_roll" => -1.0..=1.0,
+        "stride_skew" => -64.0..=64.0,
+        "rescan_zoom" => 0.85..=1.15,
+        "echo_decay" => 0.0..=0.98,
+        "rescan_feedback" => 0.0..=0.95,
+        "bandwidth_14mhz" => 0.05..=1.0,
+        "seed" | "xor_mask" => 0.0..=65535.0,
+        "max_span_px" => 4.0..=512.0,
+        "posterize_levels" => 2.0..=64.0,
+        "bit_crush_bits" => 1.0..=8.0,
+        "block_size" | "line_height" => 1.0..=64.0,
+        "mv_warp" => 0.0..=4.0,
+        "rgb_split_px" | "offset_px" => 0.0..=32.0,
+        "angle_deg" | "rotation_deg" => 0.0..=360.0,
+        "segments" => 2.0..=16.0,
+        "channel_shift" => 0.0..=3.0,
+        other if other.contains("deg") => 0.0..=360.0,
+        other if other.contains("px") || other.contains("size") => 0.0..=32.0,
+        _ => 0.0..=1.0,
+    }
+}
+
+fn show_analog_glitch_controls(ui: &mut egui::Ui, t: &Tokens, g: &VjAnalogGlitchState, actions: &mut Vec<(String, Value)>) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(format!("{}:", tl!("Analog / Glitch"))).font(Tokens::semibold(11.5)).color(t.accent));
+        for (preset, label) in [
+            ("ntsc_bent", "NTSC Bent"),
+            ("pal_bleed", "PAL Bleed"),
+            ("databend_club", "Databend"),
+            ("interlace_crt", "Interlace CRT"),
+        ] {
+            if ui.small_button(label).clicked() {
+                actions.push(("skills.vjAnalogGlitch".into(), json!({"preset": preset})));
+            }
+        }
+        ui.separator();
+        if ui.small_button(tl!("Reset Feedback")).clicked() {
+            actions.push(("vj.resetAnalogFeedback".into(), json!({})));
+        }
+    });
+    ui.add_space(3.0);
+    show_interlace_sync_row(ui, g, actions);
+    show_analog_composite_row(ui, g, actions);
+    show_digital_glitch_row(ui, g, actions);
+}
+
+fn show_interlace_sync_row(ui: &mut egui::Ui, g: &VjAnalogGlitchState, actions: &mut Vec<(String, Value)>) {
+    ui.horizontal_wrapped(|ui| {
+        let il_lbl = if g.interlace_enabled { "Interlace [ON]" } else { "Interlace" };
+        if ui.selectable_label(g.interlace_enabled, il_lbl).clicked() {
+            actions.push(("vj.setInterlace".into(), json!({"enabled": !g.interlace_enabled})));
+        }
+        let mut il_mix = g.interlace_mix;
+        if ui.add(egui::Slider::new(&mut il_mix, 0.0..=1.0).text("Mix")).changed() {
+            actions.push(("vj.setInterlace".into(), json!({"mix": il_mix})));
+        }
+        let mut comb = g.interlace_comb;
+        if ui.add(egui::Slider::new(&mut comb, 0.0..=1.0).text("Comb")).changed() {
+            actions.push(("vj.setInterlace".into(), json!({"comb": comb})));
+        }
+        ui.separator();
+        let sync_lbl = if g.sync_enabled { "Sync Disrupt [ON]" } else { "Sync Disrupt" };
+        if ui.selectable_label(g.sync_enabled, sync_lbl).clicked() {
+            actions.push(("vj.setInterlace".into(), json!({"syncEnabled": !g.sync_enabled})));
+        }
+        let mut tear = g.hsync_tear;
+        if ui.add(egui::Slider::new(&mut tear, 0.0..=1.0).text("H-Tear")).changed() {
+            actions.push(("vj.setInterlace".into(), json!({"hsyncTear": tear})));
+        }
+        let mut shear = g.hsync_shear;
+        if ui.add(egui::Slider::new(&mut shear, -1.0..=1.0).text("H-Shear")).changed() {
+            actions.push(("vj.setInterlace".into(), json!({"hsyncShear": shear})));
+        }
+        let mut roll = g.vsync_roll;
+        if ui.add(egui::Slider::new(&mut roll, -1.0..=1.0).text("V-Roll")).changed() {
+            actions.push(("vj.setInterlace".into(), json!({"vsyncRoll": roll})));
+        }
+        let mut bits = g.bit_crush_bits as f32;
+        if ui.add(egui::Slider::new(&mut bits, 1.0..=8.0).step_by(1.0).text("Bits")).changed() {
+            actions.push(("vj.setInterlace".into(), json!({"bitCrushBits": bits.round()})));
+        }
+    });
+}
+
+fn show_analog_composite_row(ui: &mut egui::Ui, g: &VjAnalogGlitchState, actions: &mut Vec<(String, Value)>) {
+    ui.horizontal_wrapped(|ui| {
+        let an_lbl = if g.analog_enabled { "Analog Composite [ON]" } else { "Analog Composite" };
+        if ui.selectable_label(g.analog_enabled, an_lbl).clicked() {
+            actions.push(("vj.setAnalogComposite".into(), json!({"enabled": !g.analog_enabled})));
+        }
+        let next_std = if g.analog_standard == "PAL_443" { "NTSC_358" } else { "PAL_443" };
+        if ui.small_button(&g.analog_standard).clicked() {
+            actions.push(("vj.setAnalogComposite".into(), json!({"standard": next_std})));
+        }
+        let mut crawl = g.dot_crawl;
+        if ui.add(egui::Slider::new(&mut crawl, 0.0..=1.0).text("Dot Crawl")).changed() {
+            actions.push(("vj.setAnalogComposite".into(), json!({"dotCrawl": crawl})));
+        }
+        let mut phase = g.burst_phase_deg;
+        if ui.add(egui::Slider::new(&mut phase, -180.0..=180.0).text("Burst °")).changed() {
+            actions.push(("vj.setAnalogComposite".into(), json!({"burstPhaseDeg": phase})));
+        }
+        let mut fold = g.voltage_fold;
+        if ui.add(egui::Slider::new(&mut fold, 0.0..=1.0).text("Fold")).changed() {
+            actions.push(("vj.setAnalogComposite".into(), json!({"voltageFold": fold})));
+        }
+        let mut fb = g.rescan_feedback;
+        if ui.add(egui::Slider::new(&mut fb, 0.0..=0.95).text("Rescan FB")).changed() {
+            actions.push(("vj.setAnalogComposite".into(), json!({"rescanFeedback": fb})));
+        }
+    });
+}
+
+fn show_digital_glitch_row(ui: &mut egui::Ui, g: &VjAnalogGlitchState, actions: &mut Vec<(String, Value)>) {
+    ui.horizontal_wrapped(|ui| {
+        let ps_lbl = if g.pixel_sort_enabled { "Pixel Sort [ON]" } else { "Pixel Sort" };
+        if ui.selectable_label(g.pixel_sort_enabled, ps_lbl).clicked() {
+            actions.push(("vj.setGlitch".into(), json!({"pixelSortEnabled": !g.pixel_sort_enabled})));
+        }
+        let mut ps_lo = g.pixel_sort_low;
+        if ui.add(egui::Slider::new(&mut ps_lo, 0.0..=1.0).text("Sort Thresh")).changed() {
+            actions.push(("vj.setGlitch".into(), json!({"pixelSortLow": ps_lo})));
+        }
+        ui.separator();
+        let sc_lbl = if g.scramble_enabled { "Scramble [ON]" } else { "Scramble" };
+        if ui.selectable_label(g.scramble_enabled, sc_lbl).clicked() {
+            actions.push(("vj.setGlitch".into(), json!({"scrambleEnabled": !g.scramble_enabled})));
+        }
+        let mut sc_amt = g.scramble_amount;
+        if ui.add(egui::Slider::new(&mut sc_amt, 0.0..=1.0).text("Scramble")).changed() {
+            actions.push(("vj.setGlitch".into(), json!({"scrambleAmount": sc_amt})));
+        }
+        ui.separator();
+        let dm_lbl = if g.datamosh_enabled { "Datamosh [ON]" } else { "Datamosh" };
+        if ui.selectable_label(g.datamosh_enabled, dm_lbl).clicked() {
+            actions.push(("vj.setGlitch".into(), json!({"datamoshEnabled": !g.datamosh_enabled})));
+        }
+        let mut dm_amt = g.datamosh_amount;
+        if ui.add(egui::Slider::new(&mut dm_amt, 0.0..=1.0).text("Datamosh")).changed() {
+            actions.push(("vj.setGlitch".into(), json!({"datamoshAmount": dm_amt})));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vj_fx_param_range;
+
+    #[test]
+    fn vj_fx_param_range_covers_signed_and_wide_bounds() {
+        assert_eq!(vj_fx_param_range("burst_phase_deg"), -180.0..=180.0);
+        assert_eq!(vj_fx_param_range("rescan_rotate_deg"), -15.0..=15.0);
+        assert_eq!(vj_fx_param_range("hsync_shear"), -1.0..=1.0);
+        assert_eq!(vj_fx_param_range("vsync_roll"), -1.0..=1.0);
+        assert_eq!(vj_fx_param_range("stride_skew"), -64.0..=64.0);
+        assert_eq!(vj_fx_param_range("rescan_zoom"), 0.85..=1.15);
+        assert_eq!(vj_fx_param_range("seed"), 0.0..=65535.0);
+        assert_eq!(vj_fx_param_range("xor_mask"), 0.0..=65535.0);
+        assert_eq!(vj_fx_param_range("max_span_px"), 4.0..=512.0);
+        assert_eq!(vj_fx_param_range("posterize_levels"), 2.0..=64.0);
+        assert_eq!(vj_fx_param_range("bit_crush_bits"), 1.0..=8.0);
+        assert_eq!(vj_fx_param_range("block_size"), 1.0..=64.0);
+        assert_eq!(vj_fx_param_range("line_height"), 1.0..=64.0);
+        assert_eq!(vj_fx_param_range("mv_warp"), 0.0..=4.0);
     }
 }

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use crate::commands::{CommandSpec, always, bad, bool_p, f64_p, str_p, u64_p};
 use crate::modulation::{ModAudioBand, ModRoute, ModSource};
-use crate::vj::{DEFAULT_SCENES, VjBlendMode, VjDeck, VjFractalState, VjLayerSnapshot, VjLfo, VjSceneSnapshot};
+use crate::vj::{DEFAULT_SCENES, VjAnalogGlitchState, VjBlendMode, VjDeck, VjFractalState, VjLayerSnapshot, VjLfo, VjSceneSnapshot};
 use crate::{EngineError, Result, Session};
 
 type Run = fn(&mut Session, &Value) -> Result<Value>;
@@ -121,6 +121,14 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             always,
             vj_auto_shorts,
         ),
+        spec(
+            "skills.vjAnalogGlitch",
+            "Configure Analog Composite & Glitch Rig (/vj-analog-glitch)",
+            &["Skills", "VJ"],
+            r#"{"preset":"ntsc_bent"|"pal_bleed"|"databend_club"|"interlace_crt"="ntsc_bent","clearExisting":bool=false}"#,
+            always,
+            vj_analog_glitch,
+        ),
     ]
 }
 
@@ -163,6 +171,12 @@ pub(crate) fn run_slash_command(s: &mut Session, head: &str, rest: &str, args: &
                 args["name"] = json!(rest);
             }
             Some(vj_auto_shorts(s, args))
+        }
+        "vj-analog-glitch" | "vj-analog" | "vj-glitch" => {
+            if !rest.is_empty() && args.get("preset").is_none() {
+                args["preset"] = json!(rest);
+            }
+            Some(vj_analog_glitch(s, args))
         }
         _ => None,
     }
@@ -880,6 +894,141 @@ pub(crate) fn vj_auto_shorts(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+// ------------------------------------------------------------------------------------- 7. /vj-analog-glitch
+
+fn analog_glitch_preset_state(preset: &str) -> (VjAnalogGlitchState, Vec<&'static str>) {
+    match preset {
+        "pal_bleed" => (
+            VjAnalogGlitchState {
+                analog_enabled: true,
+                analog_standard: "PAL_443".into(),
+                bandwidth_14mhz: 0.35,
+                dot_crawl: 0.25,
+                yc_crosstalk: 0.38,
+                chroma_bleed: 0.78,
+                burst_phase_deg: -24.0,
+                hue_drift: 0.45,
+                rgb_split_px: 3.0,
+                voltage_fold: 0.18,
+                fold_resonance: 0.45,
+                loose_sync: 0.25,
+                echo_decay: 0.65,
+                rescan_feedback: 0.48,
+                rescan_zoom: 0.985,
+                rescan_rotate_deg: -1.5,
+                ..VjAnalogGlitchState::default()
+            },
+            vec!["analog_composite"],
+        ),
+        "databend_club" => (
+            VjAnalogGlitchState {
+                sync_enabled: true,
+                hsync_tear: 0.40,
+                bit_crush_bits: 5,
+                pixel_sort_enabled: true,
+                pixel_sort_low: 0.22,
+                pixel_sort_high: 0.88,
+                pixel_sort_max_span: 192,
+                scramble_enabled: true,
+                scramble_amount: 0.45,
+                scramble_block_size: 16,
+                scramble_xor_mask: 27,
+                datamosh_enabled: true,
+                datamosh_amount: 0.65,
+                datamosh_mv_warp: 1.75,
+                datamosh_fb_corrupt: 0.28,
+                ..VjAnalogGlitchState::default()
+            },
+            vec!["pixel_sort", "address_scramble", "datamosh"],
+        ),
+        "interlace_crt" => (
+            VjAnalogGlitchState {
+                interlace_enabled: true,
+                interlace_mode: "CombEnhance".into(),
+                interlace_field_order: "TopFirst".into(),
+                interlace_line_height: 2,
+                interlace_comb: 0.65,
+                interlace_scanline_skip: 0.08,
+                interlace_mix: 1.0,
+                sync_enabled: true,
+                hsync_tear: 0.18,
+                vsync_roll: 0.08,
+                analog_enabled: true,
+                analog_standard: "NTSC_358".into(),
+                dot_crawl: 0.40,
+                rgb_split_px: 2.5,
+                rescan_feedback: 0.28,
+                ..VjAnalogGlitchState::default()
+            },
+            vec!["video_interlace", "analog_composite"],
+        ),
+        _ => (
+            VjAnalogGlitchState {
+                analog_enabled: true,
+                analog_standard: "NTSC_358".into(),
+                bandwidth_14mhz: 0.48,
+                dot_crawl: 0.55,
+                yc_crosstalk: 0.42,
+                chroma_bleed: 0.55,
+                burst_phase_deg: 18.0,
+                hue_drift: 0.35,
+                rgb_split_px: 4.5,
+                voltage_fold: 0.45,
+                fold_resonance: 0.65,
+                loose_sync: 0.35,
+                echo_decay: 0.58,
+                rescan_feedback: 0.40,
+                rescan_zoom: 1.02,
+                rescan_rotate_deg: 1.2,
+                sync_enabled: true,
+                hsync_tear: 0.32,
+                hsync_shear: 0.18,
+                ..VjAnalogGlitchState::default()
+            },
+            vec!["analog_composite", "line_sync_disrupt"],
+        ),
+    }
+}
+
+pub(crate) fn vj_analog_glitch(s: &mut Session, p: &Value) -> Result<Value> {
+    let raw_preset = str_p(p, "preset").unwrap_or("ntsc_bent").trim().to_ascii_lowercase();
+    let preset = match raw_preset.as_str() {
+        "pal_bleed" | "databend_club" | "interlace_crt" => raw_preset,
+        _ => "ntsc_bent".to_string(),
+    };
+    let clear_existing = bool_p(p, "clearExisting").unwrap_or(false);
+
+    let (state, fx_kinds) = analog_glitch_preset_state(&preset);
+    s.vj.analog_glitch = state;
+
+    if clear_existing {
+        s.vj.master_fx.clear();
+        s.modulation.clear();
+    }
+    for kind in &fx_kinds {
+        if !s.vj.master_fx.iter().any(|slot| slot.kind == *kind) {
+            s.vj.master_fx.push(VjDeck::default_effect(kind));
+        }
+    }
+
+    let route_ids = vec![
+        add_mod_route(s, "glitch-bass-hsync", ModAudioBand::Bass, "vj.sync.hsyncTear", (0.75, 0.10), (0.0, 1.0), 0.15),
+        add_mod_route(s, "glitch-high-dotcrawl", ModAudioBand::High, "vj.analog.dotCrawl", (0.70, 0.15), (0.0, 1.0), 0.20),
+        add_mod_route(s, "glitch-flux-pixelsort", ModAudioBand::Flux, "vj.glitch.pixelSortThreshold", (0.60, 0.15), (0.0, 1.0), 0.15),
+        add_mod_route(s, "glitch-beat-datamosh", ModAudioBand::BeatPulse, "vj.glitch.datamoshAmount", (0.75, 0.10), (0.0, 1.0), 0.10),
+    ];
+
+    Ok(json!({
+        "skill": "/vj-analog-glitch",
+        "preset": preset,
+        "masterFx": fx_kinds,
+        "analogGlitch": s.vj.analog_glitch,
+        "routeIds": route_ids,
+        "routesAdded": route_ids.len(),
+        "totalRoutes": s.modulation.routes.len(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,5 +1087,12 @@ mod tests {
         assert_eq!(shorts["width"], 1080);
         assert_eq!(shorts["height"], 1920);
         assert_eq!(shorts["targetLufs"], -14.0);
+
+        // 7. /vj-analog-glitch
+        let ag = s.execute("skills.run", json!({"command": "/vj-analog-glitch", "args": {"preset": "databend_club"}})).unwrap();
+        assert_eq!(ag["preset"], "databend_club");
+        assert!(s.vj.analog_glitch.pixel_sort_enabled);
+        assert!(s.vj.analog_glitch.datamosh_enabled);
+        assert!(ag["routesAdded"].as_u64().unwrap() == 4);
     }
 }

@@ -8,10 +8,11 @@
 
 #![forbid(unsafe_code)]
 
+use filmcraft_engine::render::image::Image;
 use filmcraft_engine::{Session, command_specs};
-use filmcraft_gpu::GpuCompositor;
 use filmcraft_gpu::isf_compiler::compile_isf_to_wgsl;
 use filmcraft_gpu::shader_graph::{EffectGraph, GraphNode};
+use filmcraft_gpu::{AnalogStandard, CompositeSignalParams, GpuCompositor, GpuOp};
 use serde_json::{Value, json};
 
 #[cfg(not(target_os = "hermit"))]
@@ -184,7 +185,9 @@ impl McpServer {
         let op = args
             .get("op")
             .and_then(Value::as_str)
-            .ok_or_else(|| "missing required `op` (\"probe\" | \"compile_isf\" | \"compile_graph\")".to_string())?;
+            .ok_or_else(|| {
+                "missing required `op` (\"probe\" | \"compile_isf\" | \"compile_graph\" | \"list_analog_glitch_ops\" | \"run_analog_pipeline\" | \"run_glitch_op\")".to_string()
+            })?;
 
         match op {
             "probe" => {
@@ -247,7 +250,12 @@ impl McpServer {
                     "wgsl": wgsl
                 }))
             }
-            other => Err(format!("unknown gpu shader op `{other}` (expected \"probe\", \"compile_isf\", or \"compile_graph\")")),
+            "list_analog_glitch_ops" => Ok(list_analog_glitch_ops_json()),
+            "run_analog_pipeline" => run_analog_pipeline_mcp(args),
+            "run_glitch_op" => run_glitch_op_mcp(args),
+            other => Err(format!(
+                "unknown gpu shader op `{other}` (expected \"probe\", \"compile_isf\", \"compile_graph\", \"list_analog_glitch_ops\", \"run_analog_pipeline\", or \"run_glitch_op\")"
+            )),
         }
     }
 
@@ -384,13 +392,13 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "splicy_smart_action",
-            "description": "Run a Splicy Studio slash smart action (e.g. /clean-up-audio, /import-url, /vj-import-url, /vj-build-set, /vj-vibe-look, /vj-record-to-timeline, /vj-audio-react, /vj-stem-reactive, /vj-auto-shorts, /color-look, /beat-cut).",
+            "description": "Run a Splicy Studio slash smart action (e.g. /clean-up-audio, /import-url, /vj-import-url, /vj-build-set, /vj-vibe-look, /vj-record-to-timeline, /vj-audio-react, /vj-stem-reactive, /vj-auto-shorts, /vj-analog-glitch, /color-look, /beat-cut).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Slash command or skills.* id (e.g. \"/clean-up-audio\", \"/import-url\", \"/vj-import-url\", \"/vj-build-set\", \"/color-look\", \"/beat-cut\")."
+                        "description": "Slash command or skills.* id (e.g. \"/clean-up-audio\", \"/import-url\", \"/vj-import-url\", \"/vj-build-set\", \"/vj-analog-glitch\", \"/color-look\", \"/beat-cut\")."
                     },
                     "params": {
                         "type": "object",
@@ -402,13 +410,13 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "splicy_vj_live",
-            "description": "Control the live VJ workstation deck (clip pads, A/B crossfader, 3D SDF fractals, scenes, LFOs, transport, scratch, live audio PCM analysis).",
+            "description": "Control the live VJ workstation deck (clip pads, A/B crossfader, analog composite signal, video interlacing, line/sync disruption, pixel sort/scramble/datamosh, 3D SDF fractals, scenes, LFOs, transport, scratch, live audio PCM analysis).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "VJ engine action (e.g. \"vj.populateDemoDeck\", \"vj.triggerClip\", \"vj.setCrossfader\", \"vj.setFractal\", \"vj.fractalPrompt\", \"vj.storeScene\", \"vj.recallScene\", \"vj.setLfo\", \"vj.setTransport\", \"vj.scratch\", \"vj.feedAudioPcm\")."
+                        "description": "VJ engine action (e.g. \"vj.populateDemoDeck\", \"vj.triggerClip\", \"vj.setCrossfader\", \"vj.setInterlace\", \"vj.setAnalogComposite\", \"vj.setGlitch\", \"vj.resetAnalogFeedback\", \"vj.setFractal\", \"vj.fractalPrompt\", \"vj.storeScene\", \"vj.recallScene\", \"vj.setLfo\", \"vj.setTransport\", \"vj.scratch\", \"vj.feedAudioPcm\")."
                     },
                     "params": {
                         "type": "object",
@@ -420,7 +428,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "splicy_mod_patch",
-            "description": "Patch audio/LFO/macro modulation routes and MIDI/OSC control presets.",
+            "description": "Patch audio/LFO/macro modulation routes (including vj.interlace.*, vj.sync.*, vj.analog.*, vj.glitch.*, vj.masterFx.<slot>.<param>, vj.layer.<layer>.fx.<slot>.<param>) and MIDI/OSC control presets.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -438,13 +446,13 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "splicy_gpu_shader",
-            "description": "Probe the Splicy GPU backend, compile Vidvox ISF shaders to WGSL, or compile a fused single-shader EffectGraph to WGSL.",
+            "description": "Probe the Splicy GPU backend, compile Vidvox ISF shaders or fused EffectGraphs to WGSL, list analog/glitch GPU ops (13..=19), or execute the 4-pass analog composite pipeline and digital glitch kernels on a deterministic test frame.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "op": {
                         "type": "string",
-                        "enum": ["probe", "compile_isf", "compile_graph"],
+                        "enum": ["probe", "compile_isf", "compile_graph", "list_analog_glitch_ops", "run_analog_pipeline", "run_glitch_op"],
                         "description": "GPU operation to perform."
                     },
                     "isfSource": {
@@ -455,6 +463,27 @@ fn tool_definitions() -> Vec<Value> {
                         "type": "array",
                         "description": "Ordered array of EffectGraph GraphNode objects (required when op is \"compile_graph\").",
                         "items": { "type": "object" }
+                    },
+                    "glitchOp": {
+                        "type": "string",
+                        "enum": ["video_interlace", "line_sync_disrupt", "pixel_sort", "address_scramble", "datamosh", "feedback_rescan"],
+                        "description": "Glitch kernel to execute when op is \"run_glitch_op\"."
+                    },
+                    "width": {
+                        "type": "integer",
+                        "description": "Synthetic test frame width in pixels (16..=4096, default 128)."
+                    },
+                    "height": {
+                        "type": "integer",
+                        "description": "Synthetic test frame height in pixels (16..=4096, default 128)."
+                    },
+                    "frames": {
+                        "type": "integer",
+                        "description": "Number of consecutive frames to run for \"run_analog_pipeline\" (1..=8, default 2)."
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "Optional kernel/pipeline parameter overrides for \"run_analog_pipeline\" or \"run_glitch_op\"."
                     }
                 },
                 "required": ["op"]
@@ -497,6 +526,366 @@ fn tool_definitions() -> Vec<Value> {
             }
         }),
     ]
+}
+
+fn list_analog_glitch_ops_json() -> Value {
+    json!({
+        "ops": [
+            {
+                "name": "video_interlace",
+                "opCode": 13,
+                "defaults": {
+                    "mode": 0,
+                    "topFirst": true,
+                    "lineHeight": 1,
+                    "combAmount": 0.45,
+                    "scanlineSkipProb": 0.0,
+                    "timeSec": 0.0,
+                    "mix": 1.0
+                }
+            },
+            {
+                "name": "line_sync_disrupt",
+                "opCode": 14,
+                "defaults": {
+                    "hsyncTear": 0.25,
+                    "hsyncShear": 0.0,
+                    "vsyncRoll": 0.0,
+                    "frameCollapse": 0.0,
+                    "bitCrushBits": 8,
+                    "posterizeLevels": 64,
+                    "timeSec": 0.0,
+                    "seed": 1337
+                }
+            },
+            {
+                "name": "analog_composite",
+                "opCode": 15,
+                "defaults": {
+                    "standard": "NTSC_358",
+                    "bandwidth14Mhz": 0.75,
+                    "dotCrawl": 0.25,
+                    "ycCrosstalk": 0.20,
+                    "chromaBleed": 0.30,
+                    "burstPhaseDeg": 0.0,
+                    "hueDrift": 0.15,
+                    "rgbSplitPx": 2.0,
+                    "voltageFold": 0.0,
+                    "foldResonance": 0.35,
+                    "looseSync": 0.15,
+                    "echoDecay": 0.45,
+                    "rescanFeedback": 0.25,
+                    "rescanZoom": 1.015,
+                    "rescanRotateDeg": 0.5,
+                    "timeSec": 0.0,
+                    "mix": 1.0
+                }
+            },
+            {
+                "name": "pixel_sort",
+                "opCode": 16,
+                "defaults": {
+                    "direction": 0,
+                    "sortKey": 0,
+                    "thresholdLow": 0.20,
+                    "thresholdHigh": 0.85,
+                    "maxSpanPx": 128,
+                    "reverse": false,
+                    "mix": 1.0
+                }
+            },
+            {
+                "name": "address_scramble",
+                "opCode": 17,
+                "defaults": {
+                    "scrambleAmount": 0.40,
+                    "blockSize": 16,
+                    "xorMask": 27,
+                    "strideSkew": 0,
+                    "channelShift": 0,
+                    "seed": 42
+                }
+            },
+            {
+                "name": "datamosh",
+                "opCode": 18,
+                "defaults": {
+                    "amount": 0.65,
+                    "blockSize": 16,
+                    "mvWarp": 1.50,
+                    "dropIFrames": true,
+                    "fbCorrupt": 0.20,
+                    "seed": 777
+                }
+            },
+            {
+                "name": "feedback_rescan",
+                "opCode": 19,
+                "defaults": {
+                    "echoDecay": 0.45,
+                    "rescanFeedback": 0.25,
+                    "zoom": 1.015,
+                    "rotateDeg": 0.5
+                }
+            }
+        ]
+    })
+}
+
+fn synthetic_smpte_gradient_image(w: usize, h: usize, phase: usize) -> Image {
+    const BARS: [[f32; 3]; 7] = [
+        [0.75, 0.75, 0.75],
+        [0.75, 0.75, 0.00],
+        [0.00, 0.75, 0.75],
+        [0.00, 0.75, 0.00],
+        [0.75, 0.00, 0.75],
+        [0.75, 0.00, 0.00],
+        [0.00, 0.00, 0.75],
+    ];
+    let mut img = Image::new(w, h);
+    let wf = w.max(1) as f32;
+    let hf = h.max(1) as f32;
+    for y in 0..h {
+        let v = y as f32 / hf;
+        for x in 0..w {
+            let u = x as f32 / wf;
+            let bar_idx = (((x + phase * 3) * 7) / w.max(1)) % 7;
+            let rgb = if y * 3 < h * 2 {
+                BARS[bar_idx]
+            } else {
+                let ramp = (u + (phase as f32) * 0.05).fract();
+                [ramp, (1.0 - ramp) * 0.8 + 0.1, (v * 0.7 + 0.2).clamp(0.0, 1.0)]
+            };
+            let i = (y * w + x) * 4;
+            img.px[i] = rgb[0];
+            img.px[i + 1] = rgb[1];
+            img.px[i + 2] = rgb[2];
+            img.px[i + 3] = 1.0;
+        }
+    }
+    img
+}
+
+fn image_metrics(img: &Image) -> (bool, f64, String) {
+    let mut all_finite = true;
+    let mut luma_sum = 0.0_f64;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut px_count = 0usize;
+    for px in img.px.chunks_exact(4) {
+        if !px.iter().all(|v| v.is_finite()) {
+            all_finite = false;
+        } else {
+            luma_sum += 0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64;
+        }
+        for &c in px {
+            let q = if c.is_finite() { (c.clamp(0.0, 4.0) * 1024.0).round() as u32 } else { u32::MAX };
+            for b in q.to_le_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        px_count += 1;
+    }
+    let luma_mean = if px_count > 0 { luma_sum / px_count as f64 } else { 0.0 };
+    (all_finite, luma_mean, format!("{hash:016x}"))
+}
+
+fn json_f32(obj: Option<&Value>, camel: &str, snake: &str, default: f32) -> f32 {
+    obj.and_then(|o| o.get(camel).or_else(|| o.get(snake)))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v as f32)
+        .unwrap_or(default)
+}
+
+fn json_u32(obj: Option<&Value>, camel: &str, snake: &str, default: u32) -> u32 {
+    obj.and_then(|o| o.get(camel).or_else(|| o.get(snake)))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.round() as u32)
+        .unwrap_or(default)
+}
+
+fn json_i32(obj: Option<&Value>, camel: &str, snake: &str, default: i32) -> i32 {
+    obj.and_then(|o| o.get(camel).or_else(|| o.get(snake)))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .map(|v| v.round() as i32)
+        .unwrap_or(default)
+}
+
+fn json_bool(obj: Option<&Value>, camel: &str, snake: &str, default: bool) -> bool {
+    obj.and_then(|o| o.get(camel).or_else(|| o.get(snake)))
+        .and_then(Value::as_bool)
+        .unwrap_or(default)
+}
+
+fn parse_composite_params(p: Option<&Value>) -> CompositeSignalParams {
+    let mut cfg = CompositeSignalParams::default();
+    if let Some(std_s) = p.and_then(|o| o.get("standard")).and_then(Value::as_str)
+        && std_s.to_ascii_lowercase().contains("pal")
+    {
+        cfg.standard = AnalogStandard::Pal443;
+    }
+    cfg.bandwidth_14mhz = json_f32(p, "bandwidth14Mhz", "bandwidth_14mhz", cfg.bandwidth_14mhz).clamp(0.05, 1.0);
+    cfg.dot_crawl = json_f32(p, "dotCrawl", "dot_crawl", cfg.dot_crawl).clamp(0.0, 1.0);
+    cfg.yc_crosstalk = json_f32(p, "ycCrosstalk", "yc_crosstalk", cfg.yc_crosstalk).clamp(0.0, 1.0);
+    cfg.chroma_bleed = json_f32(p, "chromaBleed", "chroma_bleed", cfg.chroma_bleed).clamp(0.0, 1.0);
+    cfg.burst_phase_deg = json_f32(p, "burstPhaseDeg", "burst_phase_deg", cfg.burst_phase_deg).clamp(-180.0, 180.0);
+    cfg.hue_drift = json_f32(p, "hueDrift", "hue_drift", cfg.hue_drift).clamp(0.0, 1.0);
+    cfg.rgb_split_px = json_f32(p, "rgbSplitPx", "rgb_split_px", cfg.rgb_split_px).clamp(0.0, 32.0);
+    cfg.voltage_fold = json_f32(p, "voltageFold", "voltage_fold", cfg.voltage_fold).clamp(0.0, 1.0);
+    cfg.fold_resonance = json_f32(p, "foldResonance", "fold_resonance", cfg.fold_resonance).clamp(0.0, 1.0);
+    cfg.loose_sync = json_f32(p, "looseSync", "loose_sync", cfg.loose_sync).clamp(0.0, 1.0);
+    cfg.echo_decay = json_f32(p, "echoDecay", "echo_decay", cfg.echo_decay).clamp(0.0, 0.98);
+    cfg.rescan_feedback = json_f32(p, "rescanFeedback", "rescan_feedback", cfg.rescan_feedback).clamp(0.0, 0.95);
+    cfg.rescan_zoom = json_f32(p, "rescanZoom", "rescan_zoom", cfg.rescan_zoom).clamp(0.85, 1.15);
+    cfg.rescan_rotate_deg = json_f32(p, "rescanRotateDeg", "rescan_rotate_deg", cfg.rescan_rotate_deg).clamp(-15.0, 15.0);
+    cfg.time_sec = json_f32(p, "timeSec", "time_sec", cfg.time_sec).max(0.0);
+    cfg.mix = json_f32(p, "mix", "mix", cfg.mix).clamp(0.0, 1.0);
+    cfg
+}
+
+fn run_analog_pipeline_mcp(args: &Value) -> Result<Value, String> {
+    let w = args.get("width").and_then(Value::as_u64).unwrap_or(128).clamp(16, 4096) as usize;
+    let h = args.get("height").and_then(Value::as_u64).unwrap_or(128).clamp(16, 4096) as usize;
+    let frames = args.get("frames").and_then(Value::as_u64).unwrap_or(2).clamp(1, 8) as usize;
+    let mut cfg = parse_composite_params(args.get("params"));
+
+    let mut comp = GpuCompositor::probe();
+    comp.reset_analog_history();
+    let backend = comp.engine.info().backend.label().to_string();
+    let base_time = cfg.time_sec;
+    let mut out = Image::new(w, h);
+    let t0 = std::time::Instant::now();
+    for f in 0..frames {
+        let src = synthetic_smpte_gradient_image(w, h, f);
+        cfg.time_sec = base_time + (f as f32) / 30.0;
+        out = comp.run_analog_composite_pipeline(&src, &cfg);
+    }
+    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let (all_finite, luma_mean, checksum) = image_metrics(&out);
+
+    Ok(json!({
+        "backend": backend,
+        "width": w,
+        "height": h,
+        "frames": frames,
+        "latencyMs": latency_ms,
+        "allFinite": all_finite,
+        "lumaMean": luma_mean,
+        "checksumFnv1a": checksum,
+    }))
+}
+
+fn build_glitch_gpu_op(name: &str, p: Option<&Value>) -> Result<(GpuOp, bool), String> {
+    match name {
+        "video_interlace" => Ok((
+            GpuOp::VideoInterlace {
+                mode: json_u32(p, "mode", "mode", 0),
+                top_first: json_bool(p, "topFirst", "top_first", true),
+                line_height: json_u32(p, "lineHeight", "line_height", 1).clamp(1, 16),
+                comb_amount: json_f32(p, "combAmount", "comb_amount", 0.45).clamp(0.0, 1.0),
+                scanline_skip_prob: json_f32(p, "scanlineSkipProb", "scanline_skip_prob", 0.0).clamp(0.0, 1.0),
+                time_sec: json_f32(p, "timeSec", "time_sec", 0.0).max(0.0),
+                mix: json_f32(p, "mix", "mix", 1.0).clamp(0.0, 1.0),
+            },
+            true,
+        )),
+        "line_sync_disrupt" => Ok((
+            GpuOp::LineSyncDisrupt {
+                hsync_tear: json_f32(p, "hsyncTear", "hsync_tear", 0.25).clamp(0.0, 1.0),
+                hsync_shear: json_f32(p, "hsyncShear", "hsync_shear", 0.0).clamp(-1.0, 1.0),
+                vsync_roll: json_f32(p, "vsyncRoll", "vsync_roll", 0.0).clamp(-1.0, 1.0),
+                frame_collapse: json_f32(p, "frameCollapse", "frame_collapse", 0.0).clamp(0.0, 1.0),
+                bit_crush_bits: json_u32(p, "bitCrushBits", "bit_crush_bits", 8).clamp(1, 8),
+                posterize_levels: json_u32(p, "posterizeLevels", "posterize_levels", 64).clamp(2, 64),
+                time_sec: json_f32(p, "timeSec", "time_sec", 0.0).max(0.0),
+                seed: json_u32(p, "seed", "seed", 1337).min(65535),
+            },
+            false,
+        )),
+        "pixel_sort" => Ok((
+            GpuOp::PixelSort {
+                direction: json_u32(p, "direction", "direction", 0).min(2),
+                sort_key: json_u32(p, "sortKey", "sort_key", 0).min(3),
+                threshold_low: json_f32(p, "thresholdLow", "threshold_low", 0.20).clamp(0.0, 1.0),
+                threshold_high: json_f32(p, "thresholdHigh", "threshold_high", 0.85).clamp(0.0, 1.0),
+                max_span_px: json_u32(p, "maxSpanPx", "max_span_px", 128).clamp(4, 512),
+                reverse: json_bool(p, "reverse", "reverse", false),
+                mix: json_f32(p, "mix", "mix", 1.0).clamp(0.0, 1.0),
+            },
+            false,
+        )),
+        "address_scramble" => Ok((
+            GpuOp::AddressScramble {
+                scramble_amount: json_f32(p, "scrambleAmount", "scramble_amount", 0.40).clamp(0.0, 1.0),
+                block_size: json_u32(p, "blockSize", "block_size", 16).clamp(2, 128),
+                xor_mask: json_u32(p, "xorMask", "xor_mask", 27).min(65535),
+                stride_skew: json_i32(p, "strideSkew", "stride_skew", 0).clamp(-64, 64),
+                channel_shift: json_u32(p, "channelShift", "channel_shift", 0).min(3),
+                seed: json_u32(p, "seed", "seed", 42).min(65535),
+            },
+            false,
+        )),
+        "datamosh" => Ok((
+            GpuOp::Datamosh {
+                amount: json_f32(p, "amount", "amount", 0.65).clamp(0.0, 1.0),
+                block_size: json_u32(p, "blockSize", "block_size", 16).clamp(4, 32),
+                mv_warp: json_f32(p, "mvWarp", "mv_warp", 1.50).clamp(0.0, 4.0),
+                drop_i_frames: json_bool(p, "dropIFrames", "drop_i_frames", true),
+                fb_corrupt: json_f32(p, "fbCorrupt", "fb_corrupt", 0.20).clamp(0.0, 1.0),
+                seed: json_u32(p, "seed", "seed", 777).min(65535),
+            },
+            true,
+        )),
+        "feedback_rescan" => Ok((
+            GpuOp::FeedbackRescan {
+                echo_decay: json_f32(p, "echoDecay", "echo_decay", 0.45).clamp(0.0, 0.98),
+                rescan_feedback: json_f32(p, "rescanFeedback", "rescan_feedback", 0.25).clamp(0.0, 0.95),
+                zoom: json_f32(p, "zoom", "rescan_zoom", 1.015).clamp(0.85, 1.15),
+                rotate_deg: json_f32(p, "rotateDeg", "rescan_rotate_deg", 0.5).clamp(-15.0, 15.0),
+            },
+            true,
+        )),
+        other => Err(format!(
+            "unknown glitch op `{other}` (expected video_interlace|line_sync_disrupt|pixel_sort|address_scramble|datamosh|feedback_rescan)"
+        )),
+    }
+}
+
+fn run_glitch_op_mcp(args: &Value) -> Result<Value, String> {
+    let op_name = args
+        .get("glitchOp")
+        .or_else(|| args.get("glitch_op"))
+        .or_else(|| args.get("opName"))
+        .or_else(|| args.get("kind"))
+        .or_else(|| args.get("effect"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing `glitchOp` for op=\"run_glitch_op\"".to_string())?;
+    let w = args.get("width").and_then(Value::as_u64).unwrap_or(128).clamp(16, 4096) as usize;
+    let h = args.get("height").and_then(Value::as_u64).unwrap_or(128).clamp(16, 4096) as usize;
+    let (gpu_op, needs_second) = build_glitch_gpu_op(op_name, args.get("params"))?;
+
+    let src_a = synthetic_smpte_gradient_image(w, h, 0);
+    let src_b = synthetic_smpte_gradient_image(w, h, 1);
+    let mut comp = GpuCompositor::probe();
+    let backend = comp.engine.info().backend.label().to_string();
+    let t0 = std::time::Instant::now();
+    let out = comp.engine.run(&src_a, if needs_second { Some(&src_b) } else { None }, gpu_op);
+    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let (all_finite, luma_mean, checksum) = image_metrics(&out);
+
+    Ok(json!({
+        "op": op_name,
+        "backend": backend,
+        "width": w,
+        "height": h,
+        "latencyMs": latency_ms,
+        "allFinite": all_finite,
+        "lumaMean": luma_mean,
+        "checksumFnv1a": checksum,
+    }))
 }
 
 fn resource_definitions() -> Vec<Value> {
@@ -1083,5 +1472,85 @@ mod tests {
         let payload: Value =
             serde_json::from_str(resp["result"]["content"][0]["text"].as_str().expect("text")).expect("json");
         assert!((payload["crossfader"].as_f64().unwrap_or(0.0) - 0.42).abs() < 1e-5);
+    }
+
+    #[test]
+    fn mcp_gpu_shader_lists_and_runs_analog_and_glitch_ops() {
+        let mut server = McpServer::new(Session::default(), None);
+
+        let list_resp = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 60,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_gpu_shader",
+                    "arguments": { "op": "list_analog_glitch_ops" }
+                }
+            }),
+        );
+        assert_eq!(list_resp["result"]["isError"], false);
+        let list_json: Value =
+            serde_json::from_str(list_resp["result"]["content"][0]["text"].as_str().expect("text")).expect("json");
+        assert_eq!(list_json["ops"].as_array().expect("ops array").len(), 7);
+
+        let analog_resp = rpc(
+            &mut server,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 61,
+                "method": "tools/call",
+                "params": {
+                    "name": "splicy_gpu_shader",
+                    "arguments": {
+                        "op": "run_analog_pipeline",
+                        "width": 64,
+                        "height": 64,
+                        "frames": 2,
+                        "params": { "standard": "PAL_443", "voltageFold": 0.35 }
+                    }
+                }
+            }),
+        );
+        assert_eq!(analog_resp["result"]["isError"], false);
+        let analog_json: Value =
+            serde_json::from_str(analog_resp["result"]["content"][0]["text"].as_str().expect("text")).expect("json");
+        assert_eq!(analog_json["allFinite"], true);
+        assert_eq!(analog_json["width"], 64);
+        assert_eq!(analog_json["frames"], 2);
+        assert!(!analog_json["checksumFnv1a"].as_str().unwrap_or("").is_empty());
+
+        for glitch_op in [
+            "video_interlace",
+            "line_sync_disrupt",
+            "pixel_sort",
+            "address_scramble",
+            "datamosh",
+            "feedback_rescan",
+        ] {
+            let g_resp = rpc(
+                &mut server,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 62,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "splicy_gpu_shader",
+                        "arguments": {
+                            "op": "run_glitch_op",
+                            "glitchOp": glitch_op,
+                            "width": 64,
+                            "height": 64
+                        }
+                    }
+                }),
+            );
+            assert_eq!(g_resp["result"]["isError"], false, "glitch op {glitch_op}");
+            let g_json: Value =
+                serde_json::from_str(g_resp["result"]["content"][0]["text"].as_str().expect("text")).expect("json");
+            assert_eq!(g_json["op"], glitch_op);
+            assert_eq!(g_json["allFinite"], true);
+        }
     }
 }

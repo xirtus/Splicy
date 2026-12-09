@@ -17,6 +17,7 @@ pub use blur::{KERNEL_REACH, bokeh_kernel};
 mod color;
 pub(crate) use color::cdl;
 mod distort;
+pub mod glitch;
 mod immersive;
 mod lights;
 mod stylize;
@@ -98,7 +99,7 @@ fn resize(img: Image, w: usize, h: usize) -> Image {
 
 /// Effects that read other frames (skipped when rendering another frame for one of them).
 pub fn is_temporal(id: &str) -> bool {
-    matches!(id, "posterize_time" | "echo" | "warp_stabilizer" | "auto_reframe")
+    matches!(id, "posterize_time" | "echo" | "warp_stabilizer" | "auto_reframe" | "video_interlace" | "analog_composite" | "datamosh")
 }
 
 impl FxEnv for ItemEnv<'_> {
@@ -592,6 +593,12 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) -> bool {
             crate::vj_fx::apply_luma_key(img, fv(e, "min_luma", cx), fv(e, "max_luma", cx), fv(e, "smoothness", cx), bv(e, "invert"));
         }
         "frei0r_halftone" => halftone_dots(img, e, cx),
+        "video_interlace" => apply_nle_video_interlace(img, e, cx),
+        "line_sync_disrupt" => apply_nle_line_sync_disrupt(img, e, cx),
+        "analog_composite" => apply_nle_analog_composite(img, e, cx),
+        "pixel_sort" => apply_nle_pixel_sort(img, e, cx),
+        "address_scramble" => apply_nle_address_scramble(img, e, cx),
+        "datamosh" => apply_nle_datamosh(img, e, cx),
         // Text
         "simple_text" => text::simple_text(img, e, cx),
         "metadata_burnin" => text::metadata_burnin(img, e, cx),
@@ -644,4 +651,115 @@ fn halftone_dots(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
             }
         }
     });
+}
+
+fn apply_nle_video_interlace(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let second_track = chv(e, "second_track");
+    let delta = fv(e, "temporal_offset_frames", cx).round().clamp(1.0, 4.0);
+    let second = if second_track > 0 {
+        cx.env.and_then(|env| env.track(second_track as usize - 1))
+    } else {
+        cx.env.and_then(|env| env.frame(-(delta as f64) / cx.frame_rate.max(1.0), e))
+    };
+    let cfg = glitch::VideoInterlaceConfig {
+        mode: glitch::InterlaceMode::from_u32(chv(e, "mode")),
+        field_order: glitch::FieldOrder::from_u32(chv(e, "field_order")),
+        line_height: (fv(e, "line_height", cx) * cx.px_scale).round().clamp(1.0, 16.0) as u32,
+        comb_amount: fv(e, "comb_amount", cx),
+        scanline_skip_prob: fv(e, "scanline_skip_prob", cx),
+        time_sec: cx.seconds as f32,
+        mix: fv(e, "mix", cx),
+    };
+    let frame_idx = (cx.seconds * cx.frame_rate.max(1.0)).round().max(0.0) as u64;
+    glitch::apply_video_interlace(img, second.as_ref(), &cfg, frame_idx);
+}
+
+fn apply_nle_line_sync_disrupt(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let cfg = glitch::LineSyncDisruptConfig {
+        hsync_tear: fv(e, "hsync_tear", cx),
+        hsync_shear: fv(e, "hsync_shear", cx),
+        vsync_roll: fv(e, "vsync_roll", cx),
+        frame_collapse: fv(e, "frame_collapse", cx),
+        bit_crush_bits: fv(e, "bit_crush_bits", cx).round().clamp(1.0, 8.0) as u32,
+        posterize_levels: fv(e, "posterize_levels", cx).round().clamp(2.0, 64.0) as u32,
+        time_sec: fv(e, "time_sec", cx) + cx.seconds as f32,
+        seed: fv(e, "seed", cx).round().clamp(0.0, 65535.0) as u32,
+    };
+    glitch::apply_line_sync_disrupt(img, &cfg);
+}
+
+fn apply_nle_analog_composite(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let cfg = glitch::CompositeSignalConfig {
+        standard: glitch::AnalogStandard::from_u32(chv(e, "standard")),
+        bandwidth_14mhz: fv(e, "bandwidth_14mhz", cx),
+        dot_crawl: fv(e, "dot_crawl", cx),
+        yc_crosstalk: fv(e, "yc_crosstalk", cx),
+        chroma_bleed: fv(e, "chroma_bleed", cx),
+        burst_phase_deg: fv(e, "burst_phase_deg", cx),
+        hue_drift: fv(e, "hue_drift", cx),
+        rgb_split_px: fv(e, "rgb_split_px", cx) * cx.px_scale,
+        voltage_fold: fv(e, "voltage_fold", cx),
+        fold_resonance: fv(e, "fold_resonance", cx),
+        loose_sync: fv(e, "loose_sync", cx),
+        echo_decay: fv(e, "echo_decay", cx),
+        rescan_feedback: fv(e, "rescan_feedback", cx),
+        rescan_zoom: fv(e, "rescan_zoom", cx),
+        rescan_rotate_deg: fv(e, "rescan_rotate_deg", cx),
+        time_sec: fv(e, "time_sec", cx) + cx.seconds as f32,
+        mix: fv(e, "mix", cx),
+    };
+    let mut history: Option<Image> = None;
+    if let Some(env) = cx.env
+        && cfg.rescan_feedback > 0.0
+        && cfg.echo_decay > 0.0
+    {
+        let dt = 1.0 / cx.frame_rate.max(1.0);
+        for k in (1..=3).rev() {
+            if let Some(mut tap) = env.frame(-(k as f64) * dt, e) {
+                if let Some(prev_hist) = history.as_ref() {
+                    glitch::apply_feedback_rescan(&mut tap, Some(prev_hist), cfg.echo_decay, cfg.rescan_feedback, cfg.rescan_zoom, cfg.rescan_rotate_deg);
+                }
+                history = Some(tap);
+            }
+        }
+    }
+    glitch::apply_analog_composite(img, history.as_ref(), None, &cfg);
+}
+
+fn apply_nle_pixel_sort(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let cfg = glitch::PixelSortConfig {
+        direction: glitch::PixelSortDirection::from_u32(chv(e, "direction")),
+        sort_key: glitch::PixelSortKey::from_u32(chv(e, "sort_key")),
+        threshold_low: fv(e, "threshold_low", cx),
+        threshold_high: fv(e, "threshold_high", cx),
+        max_span_px: (fv(e, "max_span_px", cx) * cx.px_scale).round().clamp(4.0, 512.0) as u32,
+        reverse: bv(e, "reverse"),
+        mix: fv(e, "mix", cx),
+    };
+    glitch::apply_pixel_sort(img, &cfg);
+}
+
+fn apply_nle_address_scramble(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let cfg = glitch::AddressScrambleConfig {
+        scramble_amount: fv(e, "scramble_amount", cx),
+        block_size: (fv(e, "block_size", cx) * cx.px_scale).round().clamp(2.0, 128.0) as u32,
+        xor_mask: fv(e, "xor_mask", cx).round().clamp(0.0, 65535.0) as u32,
+        stride_skew: (fv(e, "stride_skew", cx) * cx.px_scale).round().clamp(-64.0, 64.0) as i32,
+        channel_shift: fv(e, "channel_shift", cx).round().clamp(0.0, 3.0) as u32,
+        seed: fv(e, "seed", cx).round().clamp(0.0, 65535.0) as u32,
+    };
+    glitch::apply_address_scramble(img, &cfg);
+}
+
+fn apply_nle_datamosh(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    let prev = cx.env.and_then(|env| env.frame(-1.0 / cx.frame_rate.max(1.0), e));
+    let cfg = glitch::DatamoshConfig {
+        amount: fv(e, "amount", cx),
+        block_size: (fv(e, "block_size", cx) * cx.px_scale).round().clamp(4.0, 32.0) as u32,
+        mv_warp: fv(e, "mv_warp", cx),
+        drop_i_frames: bv(e, "drop_i_frames"),
+        fb_corrupt: fv(e, "fb_corrupt", cx),
+        seed: fv(e, "seed", cx).round().clamp(0.0, 65535.0) as u32,
+    };
+    glitch::apply_datamosh(img, prev.as_ref(), &cfg);
 }

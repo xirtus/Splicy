@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_os = "hermit"))]
+pub mod analog_pipeline;
 pub mod hap;
 pub mod isf_compiler;
 #[cfg(not(target_os = "hermit"))]
@@ -23,8 +25,18 @@ pub mod wgpu_backend;
 use eframe::wgpu as eframe_wgpu;
 use filmcraft_render::image::Image;
 use filmcraft_render::plan::{DeviceCaps, FramePlan};
+use filmcraft_render::vfx::glitch::{
+    self, AddressScrambleConfig, DatamoshConfig, FieldOrder, InterlaceMode, LineSyncDisruptConfig,
+    PixelSortConfig, PixelSortDirection, PixelSortKey, VideoInterlaceConfig,
+};
+pub use filmcraft_render::vfx::glitch::{AnalogStandard, CompositeSignalConfig};
 use filmcraft_render::vj_fx;
 use serde::{Deserialize, Serialize};
+
+/// 17-field parameter struct for the 4-pass physical composite analog signal pipeline
+/// (`GpuOp::AnalogComposite` / `GpuCompositor::run_analog_composite_pipeline`), aliased directly
+/// to [`filmcraft_render::vfx::glitch::CompositeSignalConfig`] for zero-overhead CPU/GPU parity.
+pub type CompositeSignalParams = CompositeSignalConfig;
 
 /// Active GPU acceleration backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +111,64 @@ pub enum GpuOp {
     LumaDisplace { amount_x_px: f32, amount_y_px: f32 },
     /// LZX video-rate plasma & concentric interference ring oscillator.
     VideoPlasma { time_sec: f32, freq: f32, rings: f32, palette: u32 },
+    /// R1: Video interlacing (field weaving, odd/even interleave, comb enhance, scanline skip).
+    VideoInterlace {
+        mode: u32,
+        top_first: bool,
+        line_height: u32,
+        comb_amount: f32,
+        scanline_skip_prob: f32,
+        time_sec: f32,
+        mix: f32,
+    },
+    /// R1: H-sync tearing/shear, V-sync roll, vertical frame collapse, bit-crush & posterize.
+    LineSyncDisrupt {
+        hsync_tear: f32,
+        hsync_shear: f32,
+        vsync_roll: f32,
+        frame_collapse: f32,
+        bit_crush_bits: u32,
+        posterize_levels: u32,
+        time_sec: f32,
+        seed: u32,
+    },
+    /// R2: 4-pass physical composite analog signal pipeline (NTSC 3.58 / PAL 4.43).
+    AnalogComposite(CompositeSignalParams),
+    /// R3: Bounded-span pixel sorting (`Horizontal` | `Vertical` | `Diagonal`).
+    PixelSort {
+        direction: u32,
+        sort_key: u32,
+        threshold_low: f32,
+        threshold_high: f32,
+        max_span_px: u32,
+        reverse: bool,
+        mix: f32,
+    },
+    /// R3: Address-line bit-XOR scrambling, stride skew, and byte-lane channel shift.
+    AddressScramble {
+        scramble_amount: f32,
+        block_size: u32,
+        xor_mask: u32,
+        stride_skew: i32,
+        channel_shift: u32,
+        seed: u32,
+    },
+    /// R3: Macroblock SAD motion-vector advection & framebuffer corruption (`datamosh`).
+    Datamosh {
+        amount: f32,
+        block_size: u32,
+        mv_warp: f32,
+        drop_i_frames: bool,
+        fb_corrupt: f32,
+        seed: u32,
+    },
+    /// R2/Pass 4: Standalone temporal echo & affine rescan feedback pass.
+    FeedbackRescan {
+        echo_decay: f32,
+        rescan_feedback: f32,
+        zoom: f32,
+        rotate_deg: f32,
+    },
 }
 
 impl GpuOp {
@@ -136,6 +206,88 @@ impl GpuOp {
             }
             Self::VideoPlasma { time_sec, freq, rings, palette } => {
                 (12, palette, time_sec, freq, rings, 0.0, [0.0; 4])
+            }
+            Self::VideoInterlace {
+                mode,
+                top_first,
+                line_height,
+                comb_amount,
+                scanline_skip_prob,
+                time_sec,
+                mix,
+            } => {
+                let sub_mode = (mode & 0xF)
+                    | (u32::from(top_first) << 4)
+                    | ((line_height.clamp(1, 16) & 0xFF) << 8);
+                (13, sub_mode, comb_amount, scanline_skip_prob, time_sec, mix, [0.0; 4])
+            }
+            Self::LineSyncDisrupt {
+                hsync_tear,
+                hsync_shear,
+                vsync_roll,
+                frame_collapse,
+                bit_crush_bits,
+                posterize_levels,
+                time_sec,
+                seed,
+            } => {
+                let sub_mode = (bit_crush_bits.clamp(1, 8) & 0xF)
+                    | ((posterize_levels.clamp(2, 64) & 0x7F) << 4)
+                    | ((seed & 0xFFFF) << 16);
+                (14, sub_mode, hsync_tear, hsync_shear, vsync_roll, frame_collapse, [time_sec, 0.0, 0.0, 0.0])
+            }
+            Self::AnalogComposite(p) => (
+                15,
+                u32::from(p.standard == AnalogStandard::Pal443),
+                p.bandwidth_14mhz,
+                p.dot_crawl,
+                p.yc_crosstalk,
+                p.chroma_bleed,
+                [p.burst_phase_deg, p.rgb_split_px, p.voltage_fold, p.rescan_feedback],
+            ),
+            Self::PixelSort {
+                direction,
+                sort_key,
+                threshold_low,
+                threshold_high,
+                max_span_px,
+                reverse,
+                mix,
+            } => {
+                let sub_mode = (direction & 0x3)
+                    | ((sort_key & 0x3) << 2)
+                    | (u32::from(reverse) << 4)
+                    | ((max_span_px.clamp(4, 512) & 0xFFF) << 8);
+                (16, sub_mode, threshold_low, threshold_high, mix, 0.0, [0.0; 4])
+            }
+            Self::AddressScramble {
+                scramble_amount,
+                block_size,
+                xor_mask,
+                stride_skew,
+                channel_shift,
+                seed,
+            } => {
+                let sub_mode = (block_size.clamp(2, 128) & 0xFF)
+                    | ((channel_shift & 0x3) << 8)
+                    | ((seed & 0xFFFF) << 16);
+                (17, sub_mode, scramble_amount, xor_mask as f32, stride_skew as f32, 0.0, [0.0; 4])
+            }
+            Self::Datamosh {
+                amount,
+                block_size,
+                mv_warp,
+                drop_i_frames,
+                fb_corrupt,
+                seed,
+            } => {
+                let sub_mode = (block_size.clamp(4, 32) & 0x3F)
+                    | (u32::from(drop_i_frames) << 6)
+                    | ((seed & 0xFFFF) << 16);
+                (18, sub_mode, amount, mv_warp, fb_corrupt, 0.0, [0.0; 4])
+            }
+            Self::FeedbackRescan { echo_decay, rescan_feedback, zoom, rotate_deg } => {
+                (19, 0, echo_decay, rescan_feedback, zoom, rotate_deg.to_radians(), [0.0; 4])
             }
         }
     }
@@ -234,6 +386,10 @@ pub struct GpuEngine {
     sdf_renderer: Option<sdf::WgpuSdfRenderer>,
     #[cfg(not(target_os = "hermit"))]
     sdf_init_attempted: bool,
+    cpu_analog_history: Option<Image>,
+    cpu_datamosh_history: Option<Image>,
+    cpu_interlace_prev: Option<Image>,
+    cpu_interlace_frame_idx: u64,
     info: GpuInfo,
     pub gpu_frames: u64,
     pub cpu_fallback_frames: u64,
@@ -250,6 +406,10 @@ impl GpuEngine {
                     wgpu: Some(engine),
                     sdf_renderer: None,
                     sdf_init_attempted: false,
+                    cpu_analog_history: None,
+                    cpu_datamosh_history: None,
+                    cpu_interlace_prev: None,
+                    cpu_interlace_frame_idx: 0,
                     info,
                     gpu_frames: 0,
                     cpu_fallback_frames: 0,
@@ -259,6 +419,10 @@ impl GpuEngine {
                 wgpu: None,
                 sdf_renderer: None,
                 sdf_init_attempted: true,
+                cpu_analog_history: None,
+                cpu_datamosh_history: None,
+                cpu_interlace_prev: None,
+                cpu_interlace_frame_idx: 0,
                 info: GpuInfo::cpu_fallback(),
                 gpu_frames: 0,
                 cpu_fallback_frames: 0,
@@ -267,7 +431,15 @@ impl GpuEngine {
         #[cfg(target_os = "hermit")]
         {
             let info = sexos_gpu::probe_sexos_gpu();
-            Self { info, gpu_frames: 0, cpu_fallback_frames: 0 }
+            Self {
+                cpu_analog_history: None,
+                cpu_datamosh_history: None,
+                cpu_interlace_prev: None,
+                cpu_interlace_frame_idx: 0,
+                info,
+                gpu_frames: 0,
+                cpu_fallback_frames: 0,
+            }
         }
     }
 
@@ -282,6 +454,34 @@ impl GpuEngine {
     #[cfg(not(target_os = "hermit"))]
     pub(crate) fn wgpu(&self) -> Option<&wgpu_backend::WgpuEngine> {
         self.wgpu.as_ref()
+    }
+
+    /// Clear double-buffered temporal analog rescan feedback history (both GPU and CPU fallback).
+    pub fn reset_analog_history(&mut self) {
+        #[cfg(not(target_os = "hermit"))]
+        if let Some(engine) = self.wgpu.as_mut() {
+            engine.reset_analog_history();
+        }
+        self.cpu_analog_history = None;
+    }
+
+    /// Clear persistent datamosh P-frame history (both GPU and CPU fallback).
+    pub fn reset_datamosh_history(&mut self) {
+        #[cfg(not(target_os = "hermit"))]
+        if let Some(engine) = self.wgpu.as_mut() {
+            engine.reset_datamosh_history();
+        }
+        self.cpu_datamosh_history = None;
+    }
+
+    /// Clear previous interlace field frame history (both GPU and CPU fallback).
+    pub fn reset_prev_interlace(&mut self) {
+        #[cfg(not(target_os = "hermit"))]
+        if let Some(engine) = self.wgpu.as_mut() {
+            engine.reset_prev_interlace();
+        }
+        self.cpu_interlace_prev = None;
+        self.cpu_interlace_frame_idx = 0;
     }
 
     /// Number of persistent VRAM buffer pool hits (zero-allocation buffer reuses).
@@ -302,6 +502,12 @@ impl GpuEngine {
         0
     }
 
+    /// Execute the 4-pass physical composite analog signal pipeline (`analog_composite.wgsl` on
+    /// desktop `wgpu`, or `filmcraft_render::vfx::glitch::apply_analog_composite` fallback).
+    pub fn run_analog_composite_pipeline(&mut self, src: &Image, params: &CompositeSignalParams) -> Image {
+        self.run(src, None, GpuOp::AnalogComposite(*params))
+    }
+
     /// Execute a compositing or VJ/linear FX pass on the hardware GPU when available, falling back
     /// seamlessly to the exact CPU reference implementation otherwise.
     pub fn run(&mut self, src_a: &Image, src_b: Option<&Image>, op: GpuOp) -> Image {
@@ -313,7 +519,83 @@ impl GpuEngine {
             return out;
         }
         self.cpu_fallback_frames += 1;
-        run_cpu_fallback(src_a, src_b, op)
+        self.run_cpu_op(src_a, src_b, op)
+    }
+
+    fn run_cpu_op(&mut self, src_a: &Image, src_b: Option<&Image>, op: GpuOp) -> Image {
+        match op {
+            GpuOp::AnalogComposite(params) => {
+                let mut out = src_a.clone();
+                let mut next_hist = Image::new(src_a.w, src_a.h);
+                let hist_ref = self.cpu_analog_history.as_ref().filter(|h| h.w == src_a.w && h.h == src_a.h);
+                glitch::apply_analog_composite(&mut out, hist_ref, Some(&mut next_hist), &params);
+                self.cpu_analog_history = Some(next_hist);
+                out
+            }
+            GpuOp::FeedbackRescan { echo_decay, rescan_feedback, zoom, rotate_deg } => {
+                let mut out = src_a.clone();
+                let hist_ref = self.cpu_analog_history.as_ref().filter(|h| h.w == src_a.w && h.h == src_a.h);
+                glitch::apply_feedback_rescan(&mut out, hist_ref, echo_decay, rescan_feedback, zoom, rotate_deg);
+                self.cpu_analog_history = Some(out.clone());
+                out
+            }
+            GpuOp::VideoInterlace {
+                mode,
+                top_first,
+                line_height,
+                comb_amount,
+                scanline_skip_prob,
+                time_sec,
+                mix,
+            } => {
+                let mut out = src_a.clone();
+                let second_ref = src_b
+                    .filter(|b| b.w == src_a.w && b.h == src_a.h)
+                    .or_else(|| self.cpu_interlace_prev.as_ref().filter(|p| p.w == src_a.w && p.h == src_a.h));
+                let cfg = VideoInterlaceConfig {
+                    mode: InterlaceMode::from_u32(mode),
+                    field_order: if top_first { FieldOrder::TopFirst } else { FieldOrder::BottomFirst },
+                    line_height,
+                    comb_amount,
+                    scanline_skip_prob,
+                    time_sec,
+                    mix,
+                };
+                glitch::apply_video_interlace(&mut out, second_ref, &cfg, self.cpu_interlace_frame_idx);
+                self.cpu_interlace_prev = Some(src_a.clone());
+                self.cpu_interlace_frame_idx = self.cpu_interlace_frame_idx.wrapping_add(1);
+                out
+            }
+            GpuOp::Datamosh {
+                amount,
+                block_size,
+                mv_warp,
+                drop_i_frames,
+                fb_corrupt,
+                seed,
+            } => {
+                let mut out = src_a.clone();
+                let prev_ref = src_b
+                    .filter(|b| b.w == src_a.w && b.h == src_a.h)
+                    .or_else(|| self.cpu_datamosh_history.as_ref().filter(|p| p.w == src_a.w && p.h == src_a.h));
+                let cfg = DatamoshConfig {
+                    amount,
+                    block_size,
+                    mv_warp,
+                    drop_i_frames,
+                    fb_corrupt,
+                    seed,
+                };
+                glitch::apply_datamosh(&mut out, prev_ref, &cfg);
+                self.cpu_datamosh_history = Some(if drop_i_frames && amount > 0.0 {
+                    out.clone()
+                } else {
+                    src_a.clone()
+                });
+                out
+            }
+            other => run_cpu_fallback(src_a, src_b, other),
+        }
     }
 
     /// Execute the fused single-pass WGSL megakernel directly from planar YUV420 (BT.709) planes:
@@ -547,6 +829,124 @@ fn run_cpu_fallback(src_a: &Image, src_b: Option<&Image>, op: GpuOp) -> Image {
                     out.px[oi + 3] = 1.0;
                 }
             }
+            out
+        }
+        GpuOp::VideoInterlace {
+            mode,
+            top_first,
+            line_height,
+            comb_amount,
+            scanline_skip_prob,
+            time_sec,
+            mix,
+        } => {
+            let mut out = src_a.clone();
+            let cfg = VideoInterlaceConfig {
+                mode: InterlaceMode::from_u32(mode),
+                field_order: if top_first { FieldOrder::TopFirst } else { FieldOrder::BottomFirst },
+                line_height,
+                comb_amount,
+                scanline_skip_prob,
+                time_sec,
+                mix,
+            };
+            glitch::apply_video_interlace(&mut out, src_b, &cfg, 0);
+            out
+        }
+        GpuOp::LineSyncDisrupt {
+            hsync_tear,
+            hsync_shear,
+            vsync_roll,
+            frame_collapse,
+            bit_crush_bits,
+            posterize_levels,
+            time_sec,
+            seed,
+        } => {
+            let mut out = src_a.clone();
+            let cfg = LineSyncDisruptConfig {
+                hsync_tear,
+                hsync_shear,
+                vsync_roll,
+                frame_collapse,
+                bit_crush_bits,
+                posterize_levels,
+                time_sec,
+                seed,
+            };
+            glitch::apply_line_sync_disrupt(&mut out, &cfg);
+            out
+        }
+        GpuOp::AnalogComposite(params) => {
+            let mut out = src_a.clone();
+            glitch::apply_analog_composite(&mut out, src_b, None, &params);
+            out
+        }
+        GpuOp::PixelSort {
+            direction,
+            sort_key,
+            threshold_low,
+            threshold_high,
+            max_span_px,
+            reverse,
+            mix,
+        } => {
+            let mut out = src_a.clone();
+            let cfg = PixelSortConfig {
+                direction: PixelSortDirection::from_u32(direction),
+                sort_key: PixelSortKey::from_u32(sort_key),
+                threshold_low,
+                threshold_high,
+                max_span_px,
+                reverse,
+                mix,
+            };
+            glitch::apply_pixel_sort(&mut out, &cfg);
+            out
+        }
+        GpuOp::AddressScramble {
+            scramble_amount,
+            block_size,
+            xor_mask,
+            stride_skew,
+            channel_shift,
+            seed,
+        } => {
+            let mut out = src_a.clone();
+            let cfg = AddressScrambleConfig {
+                scramble_amount,
+                block_size,
+                xor_mask,
+                stride_skew,
+                channel_shift,
+                seed,
+            };
+            glitch::apply_address_scramble(&mut out, &cfg);
+            out
+        }
+        GpuOp::Datamosh {
+            amount,
+            block_size,
+            mv_warp,
+            drop_i_frames,
+            fb_corrupt,
+            seed,
+        } => {
+            let mut out = src_a.clone();
+            let cfg = DatamoshConfig {
+                amount,
+                block_size,
+                mv_warp,
+                drop_i_frames,
+                fb_corrupt,
+                seed,
+            };
+            glitch::apply_datamosh(&mut out, src_b, &cfg);
+            out
+        }
+        GpuOp::FeedbackRescan { echo_decay, rescan_feedback, zoom, rotate_deg } => {
+            let mut out = src_a.clone();
+            glitch::apply_feedback_rescan(&mut out, src_b, echo_decay, rescan_feedback, zoom, rotate_deg);
             out
         }
     }
@@ -953,7 +1353,30 @@ impl GpuCompositor {
         if let Some(p) = prep {
             self.uploaded_bytes = self.uploaded_bytes.saturating_add(p.bytes() as u64);
         }
-        unreachable!("use GpuEngine::run for offscreen WGSL compositing ({} px plan)", plan.max_side())
+        std::panic::resume_unwind(Box::new(format!(
+            "use GpuEngine::run for offscreen WGSL compositing ({} px plan)",
+            plan.max_side()
+        )))
+    }
+
+    /// Execute the 4-pass physical composite analog signal pipeline on the active GPU/CPU engine,
+    /// feeding temporal rescan echo history across consecutive calls.
+    pub fn run_analog_composite_pipeline(
+        &mut self,
+        src: &Image,
+        params: &CompositeSignalParams,
+    ) -> Image {
+        self.engine.run_analog_composite_pipeline(src, params)
+    }
+
+    /// Reset double-buffered analog rescan feedback history (e.g. on clip cut or blackout).
+    pub fn reset_analog_history(&mut self) {
+        self.engine.reset_analog_history();
+    }
+
+    /// Reset persistent datamosh P-frame history.
+    pub fn reset_datamosh_history(&mut self) {
+        self.engine.reset_datamosh_history();
     }
 
     /// Execute a runtime-compiled ISF WGSL shader into an RGBA8 output buffer on the hardware GPU.
@@ -1219,6 +1642,286 @@ mod tests {
 
         if gpu.is_hardware_gpu() {
             assert!(gpu.gpu_frames >= 4, "expected all 4 vbash/LZX ops on hardware GPU, got {}", gpu.gpu_frames);
+        }
+    }
+
+    fn make_glitch_test_frame(w: usize, h: usize, phase: f32) -> Image {
+        let mut img = Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let u = x as f32 / w.max(1) as f32;
+                let v = y as f32 / h.max(1) as f32;
+                let bar = if ((x / 8) + (phase as usize)) % 2 == 0 { 0.85 } else { 0.15 };
+                img.px[i] = (0.1 + 0.75 * u).clamp(0.0, 1.0);
+                img.px[i + 1] = (0.15 + 0.65 * v).clamp(0.0, 1.0);
+                img.px[i + 2] = bar;
+                img.px[i + 3] = 1.0;
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn gpu_op_13_to_19_uniform_packing_and_gpu_cpu_parity() {
+        let mut gpu = GpuEngine::probe();
+        let (w, h) = (64, 48);
+        let src_a = make_glitch_test_frame(w, h, 0.0);
+        let src_b = make_glitch_test_frame(w, h, 1.0);
+
+        // Verify exact SPEC §2.4.A uniform packing for 13..=19
+        let op13 = GpuOp::VideoInterlace {
+            mode: 2,
+            top_first: true,
+            line_height: 2,
+            comb_amount: 0.6,
+            scanline_skip_prob: 0.15,
+            time_sec: 1.5,
+            mix: 0.9,
+        };
+        let (code13, sub13, p0, p1, p2, p3, _) = op13.to_uniforms();
+        assert_eq!(code13, 13);
+        assert_eq!(sub13, 2 | (1 << 4) | (2 << 8));
+        assert_eq!((p0, p1, p2, p3), (0.6, 0.15, 1.5, 0.9));
+
+        let op14 = GpuOp::LineSyncDisrupt {
+            hsync_tear: 0.4,
+            hsync_shear: -0.25,
+            vsync_roll: 0.3,
+            frame_collapse: 0.2,
+            bit_crush_bits: 5,
+            posterize_levels: 12,
+            time_sec: 2.0,
+            seed: 99,
+        };
+        let (code14, sub14, _, _, _, _, c14) = op14.to_uniforms();
+        assert_eq!(code14, 14);
+        assert_eq!(sub14, 5 | (12 << 4) | (99 << 16));
+        assert_eq!(c14[0], 2.0);
+
+        let ops: [(&str, GpuOp, Option<&Image>, f32); 6] = [
+            ("VideoInterlace", op13, Some(&src_b), 2e-2),
+            ("LineSyncDisrupt", op14, None, 2e-2),
+            (
+                "PixelSort",
+                GpuOp::PixelSort {
+                    direction: 0,
+                    sort_key: 0,
+                    threshold_low: 0.15,
+                    threshold_high: 0.85,
+                    max_span_px: 32,
+                    reverse: false,
+                    mix: 1.0,
+                },
+                None,
+                5e-2,
+            ),
+            (
+                "AddressScramble",
+                GpuOp::AddressScramble {
+                    scramble_amount: 0.5,
+                    block_size: 8,
+                    xor_mask: 27,
+                    stride_skew: 4,
+                    channel_shift: 1,
+                    seed: 42,
+                },
+                None,
+                1e-3,
+            ),
+            (
+                "Datamosh",
+                GpuOp::Datamosh {
+                    amount: 0.75,
+                    block_size: 16,
+                    mv_warp: 1.5,
+                    drop_i_frames: true,
+                    fb_corrupt: 0.35,
+                    seed: 777,
+                },
+                Some(&src_b),
+                2e-2,
+            ),
+            (
+                "FeedbackRescan",
+                GpuOp::FeedbackRescan {
+                    echo_decay: 0.6,
+                    rescan_feedback: 0.5,
+                    zoom: 1.02,
+                    rotate_deg: 1.5,
+                },
+                None,
+                1e-2,
+            ),
+        ];
+
+        for (label, op, b_opt, tol) in ops {
+            let gpu_out = gpu.run(&src_a, b_opt, op);
+            let cpu_out = run_cpu_fallback(&src_a, b_opt, op);
+            assert_eq!((gpu_out.w, gpu_out.h), (w, h), "{label} dimensions");
+            assert!(gpu_out.px.iter().all(|v| v.is_finite()), "{label} non-finite output");
+            for p in gpu_out.px.chunks_exact(4) {
+                assert!((0.0..=1.0).contains(&p[3]), "{label} alpha out of range: {}", p[3]);
+            }
+            if label != "PixelSort" {
+                let mut max_err = 0.0f32;
+                for (&g, &c) in gpu_out.px.iter().zip(cpu_out.px.iter()) {
+                    max_err = max_err.max((g - c).abs());
+                }
+                assert!(max_err <= tol, "{label} GPU/CPU max_err {max_err} > {tol}");
+            }
+        }
+    }
+
+    #[test]
+    fn analog_composite_4pass_pipeline_reuses_vram_pool_and_matches_cpu() {
+        let mut comp = GpuCompositor::probe();
+        let (w, h) = (64, 48);
+        let src = make_glitch_test_frame(w, h, 0.0);
+        let params = CompositeSignalParams {
+            standard: AnalogStandard::Pal443,
+            bandwidth_14mhz: 0.65,
+            dot_crawl: 0.3,
+            yc_crosstalk: 0.25,
+            chroma_bleed: 0.35,
+            burst_phase_deg: 18.0,
+            hue_drift: 0.2,
+            rgb_split_px: 2.5,
+            voltage_fold: 0.25,
+            fold_resonance: 0.4,
+            loose_sync: 0.2,
+            echo_decay: 0.65,
+            rescan_feedback: 0.55,
+            rescan_zoom: 1.02,
+            rescan_rotate_deg: 1.0,
+            time_sec: 0.75,
+            mix: 0.9,
+        };
+
+        // Frame 1 (no history yet)
+        let f1_gpu = comp.run_analog_composite_pipeline(&src, &params);
+        let mut f1_cpu = src.clone();
+        let mut cpu_hist1 = Image::new(w, h);
+        glitch::apply_analog_composite(&mut f1_cpu, None, Some(&mut cpu_hist1), &params);
+
+        assert_eq!((f1_gpu.w, f1_gpu.h), (w, h));
+        assert!(f1_gpu.px.iter().all(|v| v.is_finite()));
+        let err1 = f1_gpu
+            .px
+            .iter()
+            .zip(f1_cpu.px.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err1 < 2e-2, "Frame 1 GPU/CPU analog composite mismatch: {err1}");
+
+        // Frame 2 (with temporal echo from Frame 1) + zero new VRAM allocations
+        let misses_after_f1 = comp.engine.pool_misses();
+        let hits_before_f2 = comp.engine.pool_hits();
+        let f2_gpu = comp.run_analog_composite_pipeline(&src, &params);
+        let mut f2_cpu = src.clone();
+        glitch::apply_analog_composite(&mut f2_cpu, Some(&cpu_hist1), None, &params);
+
+        let err2 = f2_gpu
+            .px
+            .iter()
+            .zip(f2_cpu.px.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err2 < 2e-2, "Frame 2 GPU/CPU analog composite mismatch: {err2}");
+
+        let f1_f2_diff = f1_gpu
+            .px
+            .iter()
+            .zip(f2_gpu.px.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(f1_f2_diff > 1e-3, "Pass 4 temporal echo must alter consecutive frames (diff={f1_f2_diff})");
+
+        if comp.engine.is_hardware_gpu() {
+            assert_eq!(
+                comp.engine.pool_misses(),
+                misses_after_f1,
+                "steady-state 4-pass analog frames must incur 0 VRAM pool misses"
+            );
+            assert!(
+                comp.engine.pool_hits() > hits_before_f2,
+                "expected VramPool hits to increment during 4-pass analog composite"
+            );
+        }
+
+        // Resetting history makes the next frame match Frame 1 again
+        comp.reset_analog_history();
+        let f_reset = comp.run_analog_composite_pipeline(&src, &params);
+        let reset_diff = f_reset
+            .px
+            .iter()
+            .zip(f1_gpu.px.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(reset_diff < 1e-5, "reset_analog_history must restore cold frame-1 state");
+
+        // Stacked temporal ops (Datamosh + VideoInterlace + PixelSort H/V/D) must not collide
+        // with history_analog!
+        let _ = comp.engine.run(
+            &src,
+            None,
+            GpuOp::Datamosh {
+                amount: 0.7,
+                block_size: 16,
+                mv_warp: 1.5,
+                drop_i_frames: true,
+                fb_corrupt: 0.2,
+                seed: 123,
+            },
+        );
+        let _ = comp.engine.run(
+            &src,
+            None,
+            GpuOp::VideoInterlace {
+                mode: 0,
+                top_first: true,
+                line_height: 1,
+                comb_amount: 0.5,
+                scanline_skip_prob: 0.0,
+                time_sec: 0.25,
+                mix: 1.0,
+            },
+        );
+        let f2_after_stack = comp.run_analog_composite_pipeline(&src, &params);
+        let stack_diff = f2_after_stack
+            .px
+            .iter()
+            .zip(f2_gpu.px.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            stack_diff < 1e-5,
+            "stacked Datamosh/VideoInterlace must not corrupt history_analog (diff={stack_diff})"
+        );
+
+        for dir in [0u32, 1, 2] {
+            let sorted = comp.engine.run(
+                &src,
+                None,
+                GpuOp::PixelSort {
+                    direction: dir,
+                    sort_key: dir,
+                    threshold_low: 0.1,
+                    threshold_high: 0.9,
+                    max_span_px: 48,
+                    reverse: dir == 1,
+                    mix: 1.0,
+                },
+            );
+            assert_eq!((sorted.w, sorted.h), (w, h));
+            assert!(sorted.px.iter().all(|v| v.is_finite()));
+            let diff = sorted
+                .px
+                .iter()
+                .zip(src.px.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(diff > 1e-3, "PixelSort dir={dir} must modify test pattern");
         }
     }
 }

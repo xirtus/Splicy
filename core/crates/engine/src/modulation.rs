@@ -398,35 +398,152 @@ impl ModulationMatrix {
 
 /// Apply evaluated modulation outputs onto known `vj.*` deck parameters.
 pub fn apply_to_vj(vj: &mut crate::vj::VjDeck, values: &BTreeMap<String, f32>) {
-    for (param, &val) in values {
-        match param.as_str() {
-            "vj.crossfader" => vj.crossfader = val.clamp(0.0, 1.0),
-            "vj.master.opacity" => vj.master_opacity = val.clamp(0.0, 1.0),
-            "vj.fractal.morph" => vj.fractal.morph = val.clamp(0.0, 1.0),
-            "vj.fractal.foldScale" | "vj.fractal.fold_scale" => vj.fractal.fold_scale = val.clamp(1.0, 4.0),
-            "vj.fractal.cameraSpeed" | "vj.fractal.camera_speed" => vj.fractal.camera_speed = val.clamp(0.0, 10.0),
-            "vj.fractal.orbitShift" | "vj.fractal.orbit_shift" => vj.fractal.orbit_shift = val.clamp(0.0, 1.0),
-            "vj.fractal.feedbackAmount" | "vj.fractal.feedback_amount" => vj.fractal.feedback_amount = val.clamp(0.0, 0.95),
-            "vj.fractal.feedbackZoom" | "vj.fractal.feedback_zoom" => vj.fractal.feedback_zoom = val.clamp(0.8, 1.25),
-            "vj.fractal.feedbackRot" | "vj.fractal.feedback_rot" => vj.fractal.feedback_rot = val.clamp(-1.0, 1.0),
-            _ => {
-                if let Some(rest) = param.strip_prefix("vj.layer.")
-                    && let Some((idx_s, prop)) = rest.split_once('.')
-                    && let Ok(li) = idx_s.parse::<usize>()
-                    && let Some(layer) = vj.layers.get_mut(li)
-                {
-                    match prop {
-                        "opacity" => layer.opacity = val.clamp(0.0, 1.0),
-                        "speed" | "transport.speed" => layer.transport.speed = val.clamp(-16.0, 16.0),
-                        "position" | "transport.position" => layer.transport.position = (val as f64).clamp(0.0, 1.0),
-                        "chromaKey.similarity" => layer.chroma_key.similarity = val.clamp(0.0, 1.0),
-                        "lumaKey.minLuma" => layer.luma_key.min_luma = val.clamp(0.0, 1.0),
-                        _ => {}
-                    }
-                }
-            }
+    for (param, &raw_val) in values {
+        if !raw_val.is_finite() {
+            continue;
         }
+        apply_single_vj_param(vj, param, raw_val);
     }
+}
+
+fn apply_single_vj_param(vj: &mut crate::vj::VjDeck, param: &str, val: f32) {
+    if apply_vj_deck_core(vj, param, val) {
+        return;
+    }
+    if let Some(prop) = param.strip_prefix("vj.interlace.") {
+        apply_vj_interlace(&mut vj.analog_glitch, prop, val);
+    } else if let Some(prop) = param.strip_prefix("vj.sync.") {
+        apply_vj_sync(&mut vj.analog_glitch, prop, val);
+    } else if let Some(prop) = param.strip_prefix("vj.analog.") {
+        apply_vj_analog(&mut vj.analog_glitch, prop, val);
+    } else if let Some(prop) = param.strip_prefix("vj.glitch.") {
+        apply_vj_glitch(&mut vj.analog_glitch, prop, val);
+    } else if let Some(rest) = param.strip_prefix("vj.masterFx.") {
+        apply_fx_slot_path(&mut vj.master_fx, rest, val);
+    } else if let Some(rest) = param.strip_prefix("vj.layer.") {
+        apply_vj_layer_target(vj, rest, val);
+    }
+}
+
+fn apply_vj_deck_core(vj: &mut crate::vj::VjDeck, param: &str, val: f32) -> bool {
+    match param {
+        "vj.crossfader" => vj.crossfader = val.clamp(0.0, 1.0),
+        "vj.master.opacity" => vj.master_opacity = val.clamp(0.0, 1.0),
+        "vj.fractal.morph" => vj.fractal.morph = val.clamp(0.0, 1.0),
+        "vj.fractal.foldScale" | "vj.fractal.fold_scale" => vj.fractal.fold_scale = val.clamp(1.0, 4.0),
+        "vj.fractal.cameraSpeed" | "vj.fractal.camera_speed" => vj.fractal.camera_speed = val.clamp(0.0, 10.0),
+        "vj.fractal.orbitShift" | "vj.fractal.orbit_shift" => vj.fractal.orbit_shift = val.clamp(0.0, 1.0),
+        "vj.fractal.feedbackAmount" | "vj.fractal.feedback_amount" => vj.fractal.feedback_amount = val.clamp(0.0, 0.95),
+        "vj.fractal.feedbackZoom" | "vj.fractal.feedback_zoom" => vj.fractal.feedback_zoom = val.clamp(0.8, 1.25),
+        "vj.fractal.feedbackRot" | "vj.fractal.feedback_rot" => vj.fractal.feedback_rot = val.clamp(-1.0, 1.0),
+        _ => return false,
+    }
+    true
+}
+
+fn apply_vj_interlace(g: &mut crate::vj::VjAnalogGlitchState, prop: &str, val: f32) {
+    match prop {
+        "mix" => g.interlace_mix = val.clamp(0.0, 1.0),
+        "comb" => g.interlace_comb = val.clamp(0.0, 1.0),
+        "scanlineSkip" | "scanline_skip" => g.interlace_scanline_skip = val.clamp(0.0, 1.0),
+        _ => {}
+    }
+}
+
+fn apply_vj_sync(g: &mut crate::vj::VjAnalogGlitchState, prop: &str, val: f32) {
+    match prop {
+        "hsyncTear" | "hsync_tear" => g.hsync_tear = val.clamp(0.0, 1.0),
+        "hsyncShear" | "hsync_shear" => g.hsync_shear = val.clamp(-1.0, 1.0),
+        "vsyncRoll" | "vsync_roll" => g.vsync_roll = val.clamp(-1.0, 1.0),
+        "frameCollapse" | "frame_collapse" => g.frame_collapse = val.clamp(0.0, 1.0),
+        "bitCrush" | "bit_crush" | "bitCrushBits" => g.bit_crush_bits = (val.round() as i64).clamp(1, 8) as u32,
+        _ => {}
+    }
+}
+
+fn apply_vj_analog(g: &mut crate::vj::VjAnalogGlitchState, prop: &str, val: f32) {
+    match prop {
+        "burstPhaseDeg" | "burst_phase_deg" => g.burst_phase_deg = val.clamp(-180.0, 180.0),
+        "hueDrift" | "hue_drift" => g.hue_drift = val.clamp(0.0, 1.0),
+        "dotCrawl" | "dot_crawl" => g.dot_crawl = val.clamp(0.0, 1.0),
+        "crosstalk" | "ycCrosstalk" | "yc_crosstalk" => g.yc_crosstalk = val.clamp(0.0, 1.0),
+        "chromaBleed" | "chroma_bleed" => g.chroma_bleed = val.clamp(0.0, 1.0),
+        "rgbSplitPx" | "rgb_split_px" => g.rgb_split_px = val.clamp(0.0, 32.0),
+        "voltageFold" | "voltage_fold" => g.voltage_fold = val.clamp(0.0, 1.0),
+        "foldResonance" | "fold_resonance" => g.fold_resonance = val.clamp(0.0, 1.0),
+        "looseSync" | "loose_sync" => g.loose_sync = val.clamp(0.0, 1.0),
+        "echoDecay" | "echo_decay" => g.echo_decay = val.clamp(0.0, 0.98),
+        "rescanFeedback" | "rescan_feedback" => g.rescan_feedback = val.clamp(0.0, 0.95),
+        "rescanZoom" | "rescan_zoom" => g.rescan_zoom = val.clamp(0.85, 1.15),
+        "rescanRotateDeg" | "rescan_rotate_deg" => g.rescan_rotate_deg = val.clamp(-15.0, 15.0),
+        _ => {}
+    }
+}
+
+fn apply_vj_glitch(g: &mut crate::vj::VjAnalogGlitchState, prop: &str, val: f32) {
+    match prop {
+        "pixelSortThreshold" | "pixel_sort_threshold" => g.pixel_sort_low = val.clamp(0.0, 1.0),
+        "pixelSortHigh" | "pixel_sort_high" => g.pixel_sort_high = val.clamp(0.0, 1.0),
+        "pixelSortMaxSpan" | "pixel_sort_max_span" => g.pixel_sort_max_span = (val.round() as i64).clamp(4, 512) as u32,
+        "scrambleAmount" | "scramble_amount" => g.scramble_amount = val.clamp(0.0, 1.0),
+        "scrambleXor" | "scramble_xor" | "scrambleXorMask" => g.scramble_xor_mask = (val.round() as i64).clamp(0, 65535) as u32,
+        "datamoshAmount" | "datamosh_amount" => g.datamosh_amount = val.clamp(0.0, 1.0),
+        "mvWarp" | "mv_warp" | "datamoshMvWarp" => g.datamosh_mv_warp = val.clamp(0.0, 4.0),
+        "fbCorrupt" | "fb_corrupt" | "datamoshFbCorrupt" => g.datamosh_fb_corrupt = val.clamp(0.0, 1.0),
+        _ => {}
+    }
+}
+
+fn apply_vj_layer_target(vj: &mut crate::vj::VjDeck, rest: &str, val: f32) {
+    let Some((idx_s, prop)) = rest.split_once('.') else { return };
+    let Ok(li) = idx_s.parse::<usize>() else { return };
+    let Some(layer) = vj.layers.get_mut(li) else { return };
+    if let Some(fx_rest) = prop.strip_prefix("fx.") {
+        apply_fx_slot_path(&mut layer.fx, fx_rest, val);
+        return;
+    }
+    match prop {
+        "opacity" => layer.opacity = val.clamp(0.0, 1.0),
+        "speed" | "transport.speed" => layer.transport.speed = val.clamp(-16.0, 16.0),
+        "position" | "transport.position" => layer.transport.position = (val as f64).clamp(0.0, 1.0),
+        "chromaKey.similarity" => layer.chroma_key.similarity = val.clamp(0.0, 1.0),
+        "lumaKey.minLuma" => layer.luma_key.min_luma = val.clamp(0.0, 1.0),
+        _ => {}
+    }
+}
+
+fn clamp_fx_slot_param(param: &str, val: f32) -> f32 {
+    match param {
+        "burst_phase_deg" => val.clamp(-180.0, 180.0),
+        "rescan_rotate_deg" => val.clamp(-15.0, 15.0),
+        "hsync_shear" | "vsync_roll" => val.clamp(-1.0, 1.0),
+        "stride_skew" => val.clamp(-64.0, 64.0),
+        "rescan_zoom" => val.clamp(0.85, 1.15),
+        "echo_decay" => val.clamp(0.0, 0.98),
+        "rescan_feedback" => val.clamp(0.0, 0.95),
+        "bandwidth_14mhz" => val.clamp(0.05, 1.0),
+        "seed" | "xor_mask" => val.clamp(0.0, 65535.0),
+        "max_span_px" => val.clamp(4.0, 512.0),
+        "posterize_levels" => val.clamp(2.0, 64.0),
+        "bit_crush_bits" => val.clamp(1.0, 8.0),
+        "block_size" | "line_height" => val.clamp(1.0, 128.0),
+        "mv_warp" => val.clamp(0.0, 4.0),
+        "rgb_split_px" | "offset_px" => val.clamp(0.0, 64.0),
+        "angle_deg" | "rotation_deg" => val.clamp(0.0, 360.0),
+        "segments" => val.clamp(2.0, 16.0),
+        "channel_shift" => val.clamp(0.0, 3.0),
+        _ => val.clamp(0.0, 1.0),
+    }
+}
+
+fn apply_fx_slot_path(fx_list: &mut [crate::vj::VjEffectSlot], rest: &str, val: f32) {
+    let Some((slot_s, param_name)) = rest.split_once('.') else { return };
+    if param_name.is_empty() {
+        return;
+    }
+    let Ok(slot_idx) = slot_s.parse::<usize>() else { return };
+    let Some(slot) = fx_list.get_mut(slot_idx) else { return };
+    slot.params.insert(param_name.to_string(), clamp_fx_slot_param(param_name, val));
 }
 
 // ------------------------------------------------------------------------------------- commands
@@ -618,5 +735,57 @@ mod tests {
         assert_eq!(restored.routes.len(), 1);
         assert_eq!(restored.routes[0].id, "cc-xf");
         assert!((restored.macros[2] - 0.65).abs() < 1e-5);
+    }
+
+    #[test]
+    fn apply_to_vj_routes_analog_glitch_and_fx_slots_with_clamping() {
+        let mut vj = crate::vj::VjDeck::default();
+        vj.master_fx.push(crate::vj::VjDeck::default_effect("analog_composite"));
+        vj.layers[0].fx.push(crate::vj::VjDeck::default_effect("pixel_sort"));
+
+        let mut values = BTreeMap::new();
+        values.insert("vj.interlace.mix".into(), 1.5);
+        values.insert("vj.interlace.comb".into(), 0.72);
+        values.insert("vj.interlace.scanlineSkip".into(), 0.25);
+        values.insert("vj.sync.hsyncTear".into(), 0.85);
+        values.insert("vj.sync.hsyncShear".into(), -0.6);
+        values.insert("vj.sync.vsyncRoll".into(), 2.0);
+        values.insert("vj.sync.frameCollapse".into(), 0.3);
+        values.insert("vj.sync.bitCrush".into(), 4.2);
+        values.insert("vj.analog.burstPhaseDeg".into(), -220.0);
+        values.insert("vj.analog.dotCrawl".into(), 0.66);
+        values.insert("vj.analog.crosstalk".into(), 0.44);
+        values.insert("vj.analog.rescanZoom".into(), 1.5);
+        values.insert("vj.analog.rescanRotateDeg".into(), -12.0);
+        values.insert("vj.glitch.pixelSortThreshold".into(), 0.35);
+        values.insert("vj.glitch.pixelSortMaxSpan".into(), 256.0);
+        values.insert("vj.glitch.scrambleXor".into(), 123.0);
+        values.insert("vj.glitch.datamoshAmount".into(), 0.8);
+        values.insert("vj.glitch.mvWarp".into(), 2.5);
+        values.insert("vj.masterFx.0.burst_phase_deg".into(), 95.0);
+        values.insert("vj.layer.0.fx.0.max_span_px".into(), 300.0);
+
+        apply_to_vj(&mut vj, &values);
+
+        assert!((vj.analog_glitch.interlace_mix - 1.0).abs() < 1e-6);
+        assert!((vj.analog_glitch.interlace_comb - 0.72).abs() < 1e-6);
+        assert!((vj.analog_glitch.interlace_scanline_skip - 0.25).abs() < 1e-6);
+        assert!((vj.analog_glitch.hsync_tear - 0.85).abs() < 1e-6);
+        assert!((vj.analog_glitch.hsync_shear - -0.6).abs() < 1e-6);
+        assert!((vj.analog_glitch.vsync_roll - 1.0).abs() < 1e-6);
+        assert!((vj.analog_glitch.frame_collapse - 0.3).abs() < 1e-6);
+        assert_eq!(vj.analog_glitch.bit_crush_bits, 4);
+        assert!((vj.analog_glitch.burst_phase_deg - -180.0).abs() < 1e-6);
+        assert!((vj.analog_glitch.dot_crawl - 0.66).abs() < 1e-6);
+        assert!((vj.analog_glitch.yc_crosstalk - 0.44).abs() < 1e-6);
+        assert!((vj.analog_glitch.rescan_zoom - 1.15).abs() < 1e-6);
+        assert!((vj.analog_glitch.rescan_rotate_deg - -12.0).abs() < 1e-6);
+        assert!((vj.analog_glitch.pixel_sort_low - 0.35).abs() < 1e-6);
+        assert_eq!(vj.analog_glitch.pixel_sort_max_span, 256);
+        assert_eq!(vj.analog_glitch.scramble_xor_mask, 123);
+        assert!((vj.analog_glitch.datamosh_amount - 0.8).abs() < 1e-6);
+        assert!((vj.analog_glitch.datamosh_mv_warp - 2.5).abs() < 1e-6);
+        assert!((vj.master_fx[0].params["burst_phase_deg"] - 95.0).abs() < 1e-6);
+        assert!((vj.layers[0].fx[0].params["max_span_px"] - 300.0).abs() < 1e-6);
     }
 }

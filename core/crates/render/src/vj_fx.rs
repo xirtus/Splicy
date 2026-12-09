@@ -7,6 +7,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::image::Image;
+use crate::vfx::glitch::{
+    self, AddressScrambleConfig, CompositeSignalConfig, DatamoshConfig, LineSyncDisruptConfig, PixelSortConfig, VideoInterlaceConfig,
+};
 
 #[inline]
 fn finite_or(v: f32, fallback: f32) -> f32 {
@@ -413,6 +416,55 @@ fn inverse_quad_homography(corners: [[f32; 2]; 4]) -> Option<[f64; 9]> {
     invert_mat3([a, b, c, d, e, f, g, h, 1.0])
 }
 
+/// Live VJ standalone wrapper for R1 video interlacing.
+pub fn apply_video_interlace(img: &Image, second: Option<&Image>, cfg: &VideoInterlaceConfig, frame_idx: u64) -> Image {
+    let mut out = img.clone();
+    glitch::apply_video_interlace(&mut out, second, cfg, frame_idx);
+    out
+}
+
+/// Live VJ standalone wrapper for R1 line/sync disruption & bit-crush.
+pub fn apply_line_sync_disrupt(img: &Image, cfg: &LineSyncDisruptConfig) -> Image {
+    let mut out = img.clone();
+    glitch::apply_line_sync_disrupt(&mut out, cfg);
+    out
+}
+
+/// Live VJ standalone wrapper for the R2 4-pass analog composite signal pipeline.
+pub fn apply_analog_composite(img: &Image, history: Option<&Image>, next_history: Option<&mut Image>, cfg: &CompositeSignalConfig) -> Image {
+    let mut out = img.clone();
+    glitch::apply_analog_composite(&mut out, history, next_history, cfg);
+    out
+}
+
+/// Live VJ standalone wrapper for Pass 4 rescan feedback/echo.
+pub fn apply_feedback_rescan(img: &Image, history: Option<&Image>, echo_decay: f32, rescan_feedback: f32, zoom: f32, rotate_deg: f32) -> Image {
+    let mut out = img.clone();
+    glitch::apply_feedback_rescan(&mut out, history, echo_decay, rescan_feedback, zoom, rotate_deg);
+    out
+}
+
+/// Live VJ standalone wrapper for R3 bounded-span pixel sorting.
+pub fn apply_pixel_sort(img: &Image, cfg: &PixelSortConfig) -> Image {
+    let mut out = img.clone();
+    glitch::apply_pixel_sort(&mut out, cfg);
+    out
+}
+
+/// Live VJ standalone wrapper for R3 address-line scrambling & stride skew.
+pub fn apply_address_scramble(img: &Image, cfg: &AddressScrambleConfig) -> Image {
+    let mut out = img.clone();
+    glitch::apply_address_scramble(&mut out, cfg);
+    out
+}
+
+/// Live VJ standalone wrapper for R3 macroblock SAD datamoshing.
+pub fn apply_datamosh(img: &Image, prev: Option<&Image>, cfg: &DatamoshConfig) -> Image {
+    let mut out = img.clone();
+    glitch::apply_datamosh(&mut out, prev, cfg);
+    out
+}
+
 fn invert_mat3(m: [f64; 9]) -> Option<[f64; 9]> {
     let c00 = m[4] * m[8] - m[5] * m[7];
     let c01 = -(m[3] * m[8] - m[5] * m[6]);
@@ -520,6 +572,9 @@ mod tests {
     use serde_json::json;
 
     use crate::image::Image;
+use crate::vfx::glitch::{
+    self, AddressScrambleConfig, CompositeSignalConfig, DatamoshConfig, LineSyncDisruptConfig, PixelSortConfig, VideoInterlaceConfig,
+};
     use crate::vj_fx::{
         IsfInputType, IsfShaderSpec, apply_chroma_key, apply_crt_vhs, apply_edge_glow, apply_kaleidoscope, apply_luma_key, apply_pixelate, apply_quad_warp,
         apply_rgb_split, apply_strobe,
