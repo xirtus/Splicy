@@ -85,7 +85,7 @@ splicy-studio --listen 127.0.0.1:7070
 splicy-studio --mcp --connect 127.0.0.1:7070
 ```
 
-The server exposes **6 curated MCP tools** (`splicy_smart_action`, `splicy_vj_live`, `splicy_mod_patch`, `splicy_gpu_shader`, `splicy_timeline_audio`, `splicy_run_command`), **4 live resources**, and **4 workflow prompts**.
+The server exposes **6 curated MCP tools** (`splicy_smart_action`, `splicy_vj_live`, `splicy_mod_patch`, `splicy_gpu_shader`, `splicy_timeline_audio`, `splicy_run_command`), **5 live resources** (including `splicy://streamtube/library`), and **4 workflow prompts**.
 
 ### Hybrid VJ-NLE Smart Actions (6 New)
 
@@ -99,6 +99,21 @@ Alongside Splicy's 10 linear NLE Smart Actions (`/clean-up-audio`, `/even-levels
 | **`/vj-audio-react`** | Patches the **6-band Live FFT Bus** through the **Universal Modulation Matrix** to drive crossfader, opacity, FX intensity, and fractal morphs |
 | **`/vj-stem-reactive`** | Routes separated **Moan** audio stems (drums, bass, vocals, synth) to dedicated visual modulation targets for instrument-aware stage reactions |
 | **`/vj-auto-shorts`** | Finds peak energy drops in a recorded VJ performance and auto-cuts beat-synced 9:16 vertical shorts (`1080×1920`) |
+| **`/import-url`** | Downloads and imports a YouTube or web video URL via StreamTube onto the timeline with optional `inSec`/`outSec` trim, SponsorBlock markers, and `.srt` auto-transcripts |
+| **`/vj-import-url`** | Fetches a YouTube or web video URL via StreamTube and loads it straight into a live VJ clip pad with optional trim bounds |
+
+---
+
+## 📺 StreamTube YouTube/URL Import (NLE + VJ)
+
+Pull YouTube and web media directly into either workstation through the built-in **StreamTube** bridge — no manual downloading, transcoding, or file juggling:
+
+- **Paste-URL Import (`/import-url` & `streamtube.importUrl`)**: Paste any YouTube or supported web URL to fetch media straight into your Splicy bin and active timeline sequence.
+- **Trim-on-Import (`inSec` / `outSec`)**: Clip only the exact segment you need during download so long streams and podcasts stay fast and lightweight.
+- **SponsorBlock Markers**: Automatically imports SponsorBlock segment ranges as color-coded timeline markers for instant skipping or one-click removal.
+- **`.srt` Auto-Transcripts**: Captions and subtitle tracks (`.srt`) are ingested automatically into Splicy's transcript editor for text-based cutting, **Remove Restarts**, and **Fix Word**.
+- **One-Click VJ Pad Loading (`/vj-import-url` & `streamtube.importToVjPad`)**: Send any URL straight to a target layer and pad in the Live VJ clip matrix, ready for BPM-synced triggering and scratching.
+- **Auto-Sync from StreamTube's Download Folder (`streamtube.syncLibrary`)**: Keep Splicy synced with your local StreamTube download library, searchable via `streamtube.search` and inspectable over MCP at `splicy://streamtube/library`.
 
 ---
 

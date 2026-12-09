@@ -3787,3 +3787,8 @@
 	A/B Crossfader	A/B 交叉推子
 	Master	主输出
 	Live Master FX	现场主控特效
+	StreamTube URL	StreamTube 链接
+	Import URL	导入链接
+	To Timeline	添加到时间轴
+	To VJ Pad	添加到 VJ 触发垫
+	Sync StreamTube	同步 StreamTube

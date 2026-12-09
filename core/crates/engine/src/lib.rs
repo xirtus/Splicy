@@ -61,6 +61,7 @@ pub mod shortcut_presets;
 pub mod shortcuts;
 pub mod skills;
 pub mod source_monitor;
+pub mod streamtube;
 pub mod sync;
 pub mod transcript;
 pub mod trim;
@@ -608,6 +609,8 @@ pub struct Session {
     pub control: midi_osc::ControlState,
     /// Universal Modulation Matrix (LFO / Audio / MIDI CC / OSC / Macro -> any parameter).
     pub modulation: modulation::ModulationMatrix,
+    /// StreamTube YouTube/URL import, cache, library sync & VJ pad loader state.
+    pub streamtube: streamtube::StreamTubeState,
 }
 
 /// An export advanced a batch at a time on the host's thread ([`Session::pump_jobs`]).
@@ -707,6 +710,7 @@ impl Session {
             vj_take: Default::default(),
             control: Default::default(),
             modulation: Default::default(),
+            streamtube: Default::default(),
         }
     }
 

@@ -27,7 +27,7 @@ use std::time::Duration;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "splicy-studio";
-const SERVER_VERSION: &str = "0.2.9";
+const SERVER_VERSION: &str = "0.2.10";
 
 /// Native MCP JSON-RPC 2.0 server backed by either an in-process [`Session`] or a remote
 /// Splicy Studio GUI instance reachable over [`LiveBridge`].
@@ -266,6 +266,9 @@ impl McpServer {
             "splicy://modulation/routes" => self
                 .execute_command("mod.listRoutes", json!({}))
                 .map_err(|e| (-32000, e))?,
+            "splicy://streamtube/library" => self
+                .execute_command("streamtube.status", json!({}))
+                .map_err(|e| (-32000, e))?,
             "splicy://commands/catalog" => {
                 let specs = command_specs();
                 let items: Vec<Value> = specs
@@ -381,13 +384,13 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "splicy_smart_action",
-            "description": "Run a Splicy Studio slash smart action (e.g. /clean-up-audio, /vj-build-set, /vj-vibe-look, /vj-record-to-timeline, /vj-audio-react, /vj-stem-reactive, /vj-auto-shorts, /color-look, /beat-cut).",
+            "description": "Run a Splicy Studio slash smart action (e.g. /clean-up-audio, /import-url, /vj-import-url, /vj-build-set, /vj-vibe-look, /vj-record-to-timeline, /vj-audio-react, /vj-stem-reactive, /vj-auto-shorts, /color-look, /beat-cut).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Slash command or skills.* id (e.g. \"/clean-up-audio\", \"/vj-build-set\", \"/color-look\", \"/beat-cut\")."
+                        "description": "Slash command or skills.* id (e.g. \"/clean-up-audio\", \"/import-url\", \"/vj-import-url\", \"/vj-build-set\", \"/color-look\", \"/beat-cut\")."
                     },
                     "params": {
                         "type": "object",
@@ -459,13 +462,13 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "splicy_timeline_audio",
-            "description": "Run timeline, media import, stem separation, voice cleanup, colour white-balance, and scope inspection actions.",
+            "description": "Run timeline, media import, StreamTube YouTube/URL import & library sync (streamtube.importUrl, streamtube.importToVjPad, streamtube.syncLibrary, streamtube.search, streamtube.setBridge, streamtube.status), stem separation, voice cleanup, colour white-balance, and scope inspection actions.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "Timeline/audio/colour action (e.g. \"file.openDemoProject\", \"file.import\", \"moan.exportStems\", \"moan.voiceCleanup\", \"lumetri.whiteBalanceSample\", \"scopes.read\")."
+                        "description": "Timeline/audio/colour/StreamTube action (e.g. \"file.openDemoProject\", \"file.import\", \"streamtube.importUrl\", \"streamtube.importToVjPad\", \"streamtube.syncLibrary\", \"streamtube.search\", \"streamtube.setBridge\", \"streamtube.status\", \"moan.exportStems\", \"moan.voiceCleanup\", \"lumetri.whiteBalanceSample\", \"scopes.read\")."
                     },
                     "params": {
                         "type": "object",
@@ -520,6 +523,12 @@ fn resource_definitions() -> Vec<Value> {
             "uri": "splicy://commands/catalog",
             "name": "Command Catalog",
             "description": "Complete catalog of registered Splicy Studio Session commands and parameter schemas.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uri": "splicy://streamtube/library",
+            "name": "StreamTube Library",
+            "description": "StreamTube YouTube/URL download bridge configuration, library sync status, and imported media items.",
             "mimeType": "application/json"
         }),
     ]
@@ -787,7 +796,7 @@ mod tests {
         assert_eq!(init["id"], 1);
         assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
         assert_eq!(init["result"]["serverInfo"]["name"], "splicy-studio");
-        assert_eq!(init["result"]["serverInfo"]["version"], "0.2.9");
+        assert_eq!(init["result"]["serverInfo"]["version"], "0.2.10");
         assert!(init["result"]["capabilities"]["tools"].is_object());
         assert!(init["result"]["capabilities"]["resources"].is_object());
         assert!(init["result"]["capabilities"]["prompts"].is_object());
@@ -978,13 +987,14 @@ mod tests {
 
         let list = rpc(&mut server, json!({ "jsonrpc": "2.0", "id": 30, "method": "resources/list" }));
         let resources = list["result"]["resources"].as_array().expect("resources");
-        assert_eq!(resources.len(), 4);
+        assert_eq!(resources.len(), 5);
 
         for uri in [
             "splicy://session/state",
             "splicy://vj/deck",
             "splicy://modulation/routes",
             "splicy://commands/catalog",
+            "splicy://streamtube/library",
         ] {
             let read = rpc(
                 &mut server,

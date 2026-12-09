@@ -191,3 +191,85 @@ fn vj_nle_smart_actions_and_live_take_to_timeline() {
     assert_eq!(short["width"], 1080);
     assert_eq!(short["height"], 1920);
 }
+
+#[test]
+fn streamtube_url_import_trim_transcript_sponsorblock_vj_pad_and_sync() {
+    use filmcraft_engine::streamtube::{parse_playlist_id, parse_srt_to_words, parse_youtube_id};
+
+    // 1. URL / playlist / SRT parsers
+    assert_eq!(parse_youtube_id("https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=12s").as_deref(), Some("aqz-KE-bpKQ"));
+    assert_eq!(parse_youtube_id("https://youtu.be/dQw4w9WgXcQ").as_deref(), Some("dQw4w9WgXcQ"));
+    assert_eq!(parse_youtube_id("https://youtube.com/shorts/abcdefghijk").as_deref(), Some("abcdefghijk"));
+    assert_eq!(parse_playlist_id("https://www.youtube.com/watch?v=aqz-KE-bpKQ&list=PL1234567890").as_deref(), Some("PL1234567890"));
+    let srt = "1\n00:00:01,000 --> 00:00:03,000\nHello Splicy VJ\n\n2\n00:00:03,500 --> 00:00:05,000\nDrop the bass\n";
+    let words = parse_srt_to_words(srt);
+    assert_eq!(words.len(), 6);
+
+    // 2. Create a dummy local media file in a temp directory
+    let tmp = std::env::temp_dir().join(format!("splicy-st-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp);
+    let media_file = tmp.join("aqz-KE-bpKQ.mp4");
+    std::fs::write(&media_file, b"dummy mp4 payload").expect("write dummy media");
+
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", json!({})).expect("openDemoProject");
+
+    // 3. /import-url with trim (inSec..outSec), timeline placement, SRT transcript & SponsorBlock markers
+    let imp = s
+        .execute(
+            "skills.run",
+            json!({
+                "command": "/import-url",
+                "params": {
+                    "url": "https://www.youtube.com/watch?v=aqz-KE-bpKQ",
+                    "localPath": media_file.to_string_lossy(),
+                    "title": "Big Buck Bunny Clip",
+                    "inSec": 5.0,
+                    "outSec": 20.0,
+                    "addToTimeline": true,
+                    "srt": srt,
+                    "sponsorSegments": [[0.0, 4.0, "intro"], [12.0, 15.0, "sponsor"]]
+                }
+            }),
+        )
+        .expect("/import-url");
+    assert_eq!(imp["videoId"], "aqz-KE-bpKQ");
+    assert_eq!(imp["addedToTimeline"], true);
+    assert_eq!(imp["captionWords"], 6);
+    assert_eq!(imp["sponsorMarkers"], 2);
+
+    // 4. /vj-import-url directly onto VJ Layer 0, Col 2 with loop points
+    let vj_imp = s
+        .execute(
+            "skills.run",
+            json!({
+                "command": "/vj-import-url",
+                "params": {
+                    "url": "https://youtu.be/dQw4w9WgXcQ",
+                    "localPath": media_file.to_string_lossy(),
+                    "vjLayer": 0,
+                    "vjCol": 2,
+                    "inSec": 2.0,
+                    "outSec": 8.0
+                }
+            }),
+        )
+        .expect("/vj-import-url");
+    assert_eq!(vj_imp["videoId"], "dQw4w9WgXcQ");
+    assert!(s.vj.layers[0].clips[2].is_some());
+
+    // 5. streamtube.syncLibrary auto-imports a new file + sibling .srt from a folder
+    let sync_dir = tmp.join("sync");
+    let _ = std::fs::create_dir_all(&sync_dir);
+    std::fs::write(sync_dir.join("synced_clip.mp4"), b"dummy mp4").expect("write synced mp4");
+    std::fs::write(sync_dir.join("synced_clip.srt"), srt).expect("write synced srt");
+    let synced = s
+        .execute("streamtube.syncLibrary", json!({"dir": sync_dir.to_string_lossy()}))
+        .expect("streamtube.syncLibrary");
+    assert_eq!(synced["synced"], 1);
+
+    let status = s.execute("streamtube.status", json!({})).expect("streamtube.status");
+    assert_eq!(status["imported"].as_array().map(|a| a.len()), Some(3));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

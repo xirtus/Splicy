@@ -12,6 +12,30 @@ use crate::theme::Tokens;
 
 const PAD: f32 = 10.0;
 
+#[derive(Clone, Default)]
+struct StreamTubeBarState {
+    url: String,
+    in_sec: f64,
+    out_sec: f64,
+    vj_layer: usize,
+    vj_col: usize,
+}
+
+fn streamtube_payload(url: &str, in_sec: f64, out_sec: f64, extra: &[(&str, Value)]) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("url".into(), Value::String(url.to_owned()));
+    if in_sec > 0.0 {
+        map.insert("inSec".into(), json!(in_sec));
+    }
+    if out_sec > 0.0 {
+        map.insert("outSec".into(), json!(out_sec));
+    }
+    for (k, v) in extra {
+        map.insert((*k).to_owned(), v.clone());
+    }
+    Value::Object(map)
+}
+
 pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;
     ui.painter().rect_filled(rect, 0.0, t.panel_bg);
@@ -118,6 +142,60 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 actions.push(("vj.setMaster".into(), json!({"opacity": master})));
             }
         });
+
+        ui.add_space(6.0);
+
+        // ---- Collapsible StreamTube URL import bar
+        let st_id = ui.make_persistent_id("vj-streamtube-bar-state");
+        let mut st = ui.data_mut(|d| d.get_temp_mut_or_default::<StreamTubeBarState>(st_id).clone());
+        let st_header = egui::RichText::new(tl!("StreamTube URL")).font(Tokens::semibold(11.5)).color(t.accent);
+        egui::CollapsingHeader::new(st_header).id_salt("vj-streamtube-url").default_open(false).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut st.url)
+                        .hint_text("https://youtube.com/watch?v=...")
+                        .desired_width(260.0),
+                );
+                ui.label(egui::RichText::new("In (s)").color(t.text_dim).size(11.0));
+                ui.add(egui::DragValue::new(&mut st.in_sec).range(0.0..=86_400.0).speed(0.5).fixed_decimals(1))
+                    .on_hover_text("Optional trim-in seconds (0.0 = start of clip)");
+                ui.label(egui::RichText::new("Out (s)").color(t.text_dim).size(11.0));
+                ui.add(egui::DragValue::new(&mut st.out_sec).range(0.0..=86_400.0).speed(0.5).fixed_decimals(1))
+                    .on_hover_text("Optional trim-out seconds (0.0 = full clip)");
+                ui.separator();
+                ui.label(egui::RichText::new("Layer").color(t.text_dim).size(11.0));
+                ui.add(egui::DragValue::new(&mut st.vj_layer).range(0..=3).speed(0.1));
+                ui.label(egui::RichText::new("Col").color(t.text_dim).size(11.0));
+                ui.add(egui::DragValue::new(&mut st.vj_col).range(0..=7).speed(0.1));
+            });
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                let url_trimmed = st.url.trim();
+                let has_url = !url_trimmed.is_empty();
+                if ui.add_enabled(has_url, egui::Button::new(tl!("Import URL"))).clicked() {
+                    let payload = streamtube_payload(url_trimmed, st.in_sec, st.out_sec, &[("addToTimeline", json!(false))]);
+                    actions.push(("streamtube.importUrl".into(), payload));
+                }
+                if ui.add_enabled(has_url, egui::Button::new(tl!("To Timeline"))).clicked() {
+                    let payload = streamtube_payload(url_trimmed, st.in_sec, st.out_sec, &[("addToTimeline", json!(true))]);
+                    actions.push(("streamtube.importUrl".into(), payload));
+                }
+                if ui.add_enabled(has_url, egui::Button::new(tl!("To VJ Pad"))).clicked() {
+                    let payload = streamtube_payload(
+                        url_trimmed,
+                        st.in_sec,
+                        st.out_sec,
+                        &[("vjLayer", json!(st.vj_layer)), ("vjCol", json!(st.vj_col))],
+                    );
+                    actions.push(("streamtube.importToVjPad".into(), payload));
+                }
+                ui.separator();
+                if ui.button(tl!("Sync StreamTube")).clicked() {
+                    actions.push(("streamtube.syncLibrary".into(), json!({})));
+                }
+            });
+        });
+        ui.data_mut(|d| d.insert_temp(st_id, st));
 
         ui.add_space(8.0);
 

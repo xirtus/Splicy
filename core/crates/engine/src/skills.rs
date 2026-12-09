@@ -138,6 +138,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
     ]
     .into_iter()
     .chain(crate::vj_skills::commands())
+    .chain(crate::streamtube::commands())
     .collect()
 }
 
@@ -162,6 +163,8 @@ fn list_skills(_: &mut Session, _: &Value) -> Result<Value> {
             {"slash": "/vj-audio-react", "command": "skills.vjAudioReact", "summary": "Configure multi-band audio-reactive VJ modulation routes & optional baked keyframes"},
             {"slash": "/vj-stem-reactive", "command": "skills.vjStemReactive", "summary": "Route Moan audio stems (drums, bass, vocals, synths) to live VJ parameters"},
             {"slash": "/vj-auto-shorts", "command": "skills.vjAutoShorts", "summary": "Create a 9:16 vertical VJ short (1080x1920) with smart reframe & loudness normalization"},
+            {"slash": "/import-url", "command": "streamtube.importUrl", "summary": "Import a YouTube / StreamTube URL with optional trimming, captions, SponsorBlock markers & timeline placement"},
+            {"slash": "/vj-import-url", "command": "streamtube.importToVjPad", "summary": "Import a YouTube / StreamTube URL directly onto a live VJ clip pad with optional loop region"},
         ]
     }))
 }
@@ -234,6 +237,9 @@ fn run_skill(s: &mut Session, p: &Value) -> Result<Value> {
         }
         other => {
             if let Some(res) = crate::vj_skills::run_slash_command(s, other, rest, &mut args) {
+                return res;
+            }
+            if let Some(res) = crate::streamtube::run_slash_command(s, other, rest, &mut args) {
                 return res;
             }
             Err(bad(CMD, format!("unknown skill `/{other}` (call `skills.list` to see available skills)")))
