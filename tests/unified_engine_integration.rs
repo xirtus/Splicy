@@ -132,3 +132,62 @@ fn unified_gpu_isf_graph_fusion_and_hap() {
     assert_eq!(hap_rgba.len(), (w * h * 4) as usize);
     assert!(hap_rgba[0] > 200, "HAP BC1 red channel should decode bright red, got {}", hap_rgba[0]);
 }
+
+#[test]
+fn vj_nle_smart_actions_and_live_take_to_timeline() {
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", json!({})).expect("openDemoProject");
+
+    // 1. /vj-build-set: populates deck, 8 scenes, LFOs, modulation routes
+    let set = s
+        .execute("skills.run", json!({"command": "/vj-build-set", "params": {"bpm": 132, "style": "psychedelic"}}))
+        .expect("/vj-build-set");
+    assert_eq!(set["scenesStored"], 8);
+    assert!((s.vj.bpm - 132.0).abs() < 0.01);
+
+    // 2. /vj-vibe-look: generates LUT + master FX + 3D SDF fractal + BrandStyle
+    let vibe = s
+        .execute(
+            "skills.run",
+            json!({"command": "/vj-vibe-look", "params": {"prompt": "cyberpunk neon Tokyo VHS cathedral", "saveBrandStyle": "Tokyo Live"}}),
+        )
+        .expect("/vj-vibe-look");
+    assert!(vibe["lutRef"].as_str().is_some());
+    assert!(s.vj.fractal.enabled);
+
+    // 3. /vj-audio-react with keyframe baking + /vj-stem-reactive
+    let react = s
+        .execute(
+            "skills.run",
+            json!({"command": "/vj-audio-react", "params": {"preset": "club", "bakeKeyframes": true}}),
+        )
+        .expect("/vj-audio-react");
+    assert!(react["keyframes"].as_array().is_some_and(|a| !a.is_empty()));
+
+    let stems = s
+        .execute("skills.run", json!({"command": "/vj-stem-reactive", "params": {}}))
+        .expect("/vj-stem-reactive");
+    assert_eq!(stems["stemRouting"].as_object().map(|m| m.len()), Some(4));
+
+    // 4. Record a live VJ take and bake straight into a multi-track NLE timeline
+    s.execute("vj.startTake", json!({"startSec": 0.0})).expect("vj.startTake");
+    s.execute("vj.recordTakeEvent", json!({"timeSec": 0.0, "kind": "triggerClip", "layer": 0, "col": 0, "value": 1.0, "label": "Intro"}))
+        .expect("recordTakeEvent 1");
+    s.execute("vj.recordTakeEvent", json!({"timeSec": 4.0, "kind": "crossfader", "value": 0.75, "label": "Drop Sweep"}))
+        .expect("recordTakeEvent 2");
+    s.execute("vj.recordTakeEvent", json!({"timeSec": 8.0, "kind": "recallScene", "value": 2.0, "label": "Drop Scene"}))
+        .expect("recordTakeEvent 3");
+    s.execute("vj.stopTake", json!({})).expect("vj.stopTake");
+
+    let baked = s
+        .execute("skills.run", json!({"command": "/vj-record-to-timeline", "params": {"name": "Club Set Live", "durationSec": 16}}))
+        .expect("/vj-record-to-timeline");
+    assert!(baked["clipsPlaced"].as_u64().unwrap_or(0) >= 1);
+
+    // 5. /vj-auto-shorts: 9:16 vertical short (1080x1920) with -14 LUFS normalizer
+    let short = s
+        .execute("skills.run", json!({"command": "/vj-auto-shorts", "params": {"name": "Club Drop Short", "durationSec": 12, "targetLufs": -14}}))
+        .expect("/vj-auto-shorts");
+    assert_eq!(short["width"], 1080);
+    assert_eq!(short["height"], 1920);
+}

@@ -13,6 +13,25 @@ use filmcraft_engine::Session;
 use filmcraft_ui_egui::FilmcraftApp;
 use serde_json::{Value, json};
 
+#[cfg_attr(target_os = "hermit", allow(dead_code))]
+mod mcp;
+
+/// Return the value passed to `--flag VALUE` or `--flag=VALUE`.
+#[cfg(not(target_os = "hermit"))]
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().cloned();
+        }
+        if let Some(val) = arg.strip_prefix(&prefix) {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
 /// SexOS's mark (the lips), drawn from the same outline as everywhere else in the system.
 #[allow(dead_code, unused_imports)]
 #[path = "../../../crates/sex-pdx/src/brand.rs"]
@@ -54,7 +73,21 @@ fn session() -> Session {
         exports(&mut session, &args);
         return session;
     }
-    let media: Vec<&String> = args.iter().filter(|a| !a.starts_with("--") && !a.ends_with(".words") && !a.ends_with(".png") && a.parse::<usize>().is_err()).collect();
+    let mut media: Vec<&String> = Vec::new();
+    let mut skip_next = false;
+    for a in &args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if a == "--listen" || a == "--connect" {
+            skip_next = true;
+            continue;
+        }
+        if !a.starts_with("--") && !a.ends_with(".words") && !a.ends_with(".png") && a.parse::<usize>().is_err() {
+            media.push(a);
+        }
+    }
     if media.is_empty() {
         return session;
     }
@@ -189,12 +222,28 @@ fn main() {
 
 #[cfg(not(target_os = "hermit"))]
 fn main() {
-    if std::env::args().any(|a| a == "--gpu-info") {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.iter().any(|a| a == "--mcp") {
+        let connect_addr = flag_value(&raw_args, "--connect");
+        mcp::run_stdio(connect_addr);
+        return;
+    }
+    if raw_args.iter().any(|a| a == "--gpu-info") {
         let gpu = filmcraft_gpu::GpuEngine::probe();
         println!("{}", serde_json::to_string_pretty(gpu.info()).unwrap_or_default());
         return;
     }
-    let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--") && (a.ends_with(".png") || a.parse::<usize>().is_ok())).collect();
+    let bridge = flag_value(&raw_args, "--listen").and_then(|addr| match mcp::LiveBridge::bind(&addr) {
+        Ok(b) => {
+            say(&format!("[splicy.mcp.listen] listening on {}", b.local_addr()));
+            Some(b)
+        }
+        Err(e) => {
+            say(&format!("[splicy.mcp.listen.failed] {addr}: {e}"));
+            None
+        }
+    });
+    let args: Vec<String> = raw_args.iter().filter(|a| !a.starts_with("--") && (a.ends_with(".png") || a.parse::<usize>().is_ok())).cloned().collect();
     let out = args.first().cloned().unwrap_or_else(|| "splicy-studio.png".into());
     let width: usize = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(1280);
     let height: usize = args.get(2).and_then(|a| a.parse().ok()).unwrap_or(800);
@@ -208,6 +257,9 @@ fn main() {
     let mut stats = Default::default();
     // The interface loads its fonts and lays its docks out over the first frames.
     for _ in 0..12 {
+        if let Some(b) = bridge.as_ref() {
+            b.poll(&mut app.session);
+        }
         let raw = sex_egui::raw_input(width, height, 1.0, ctx.zoom_factor(), start.elapsed().as_secs_f64(), Vec::new());
         let output = pass(&mut app, &mut frame, &ctx, raw);
         stats = painter.paint(&ctx, output, &mut sex_egui::raster::Target { pixels: &mut pixels, width, height, stride: width });

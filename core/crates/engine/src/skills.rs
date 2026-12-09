@@ -45,7 +45,7 @@ fn query(id: &'static str, label: &'static str, params: &'static str, run: Run) 
 pub(crate) fn commands() -> Vec<CommandSpec> {
     vec![
         query("skills.list", "List Editing Skills", "{}", list_skills),
-        spec("skills.run", "Run Slash Skill…", &["Skills"], r#"{"command":str,"args":obj?}"#, has_seq, run_skill),
+        spec("skills.run", "Run Slash Skill…", &["Skills"], r#"{"command":str,"args":obj?}"#, always, run_skill),
         spec(
             "skills.cleanUpAudio",
             "Clean Up Audio (/clean-up-audio)",
@@ -136,6 +136,9 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             lip_sync,
         ),
     ]
+    .into_iter()
+    .chain(crate::vj_skills::commands())
+    .collect()
 }
 
 // ------------------------------------------------------------------------------- catalog & runner
@@ -153,6 +156,12 @@ fn list_skills(_: &mut Session, _: &Value) -> Result<Value> {
             {"slash": "/beat-cut", "command": "skills.beatCut", "summary": "Detect music tempo & beats, place beat markers, and optionally cut video to the beat"},
             {"slash": "/vertical-shorts", "command": "skills.verticalShorts", "summary": "Generate a 9:16 vertical short (1080x1920) with smart scale-to-fill reframing"},
             {"slash": "/lip-sync", "command": "skills.lipSync", "summary": "Correct lip-sync by slipping picture or sound without moving timeline cuts"},
+            {"slash": "/vj-build-set", "command": "skills.vjBuildSet", "summary": "Build a complete BPM-synced VJ set: 4x8 pad deck, 2 LFOs, audio routes & 8 morphing scenes"},
+            {"slash": "/vj-record-to-timeline", "command": "skills.vjRecordToTimeline", "summary": "Bake a recorded VJ take (or beat-aligned VJ layers) into a multi-track NLE sequence"},
+            {"slash": "/vj-vibe-look", "command": "skills.vjVibeLook", "summary": "Unify 33^3 .cube LUT, VJ master FX, 3D SDF fractal world & optional Brand Style"},
+            {"slash": "/vj-audio-react", "command": "skills.vjAudioReact", "summary": "Configure multi-band audio-reactive VJ modulation routes & optional baked keyframes"},
+            {"slash": "/vj-stem-reactive", "command": "skills.vjStemReactive", "summary": "Route Moan audio stems (drums, bass, vocals, synths) to live VJ parameters"},
+            {"slash": "/vj-auto-shorts", "command": "skills.vjAutoShorts", "summary": "Create a 9:16 vertical VJ short (1080x1920) with smart reframe & loudness normalization"},
         ]
     }))
 }
@@ -163,7 +172,11 @@ fn run_skill(s: &mut Session, p: &Value) -> Result<Value> {
     let mut parts = raw.splitn(2, char::is_whitespace);
     let head = parts.next().unwrap_or("").trim_start_matches('/').to_ascii_lowercase();
     let rest = parts.next().map(str::trim).unwrap_or("");
-    let mut args = p.get("args").cloned().unwrap_or_else(|| json!({}));
+    let mut args = p
+        .get("args")
+        .or_else(|| p.get("params"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     if !args.is_object() {
         args = json!({});
     }
@@ -219,7 +232,12 @@ fn run_skill(s: &mut Session, p: &Value) -> Result<Value> {
             }
             lip_sync(s, &args)
         }
-        other => Err(bad(CMD, format!("unknown skill `/{other}` (call `skills.list` to see available skills)"))),
+        other => {
+            if let Some(res) = crate::vj_skills::run_slash_command(s, other, rest, &mut args) {
+                return res;
+            }
+            Err(bad(CMD, format!("unknown skill `/{other}` (call `skills.list` to see available skills)")))
+        }
     }
 }
 

@@ -65,6 +65,7 @@ pub mod sync;
 pub mod transcript;
 pub mod trim;
 pub mod vj;
+pub mod vj_skills;
 pub mod voiceover;
 
 use std::sync::Arc;
@@ -601,6 +602,8 @@ pub struct Session {
     pub media_scan: Option<media_watch::MediaScan>,
     /// Live VJ Workstation deck (Resolume / ArKaos-style multi-layer clip mixer & FX rack).
     pub vj: vj::VjDeck,
+    /// Live VJ performance take recorder and Moan stem-to-VJ routing map.
+    pub vj_take: vj_skills::VjTakeRecorder,
     /// Universal MIDI 1.0 & OSC 1.0 controller mappings + Learn state.
     pub control: midi_osc::ControlState,
     /// Universal Modulation Matrix (LFO / Audio / MIDI CC / OSC / Macro -> any parameter).
@@ -701,6 +704,7 @@ impl Session {
             media_stamps: Default::default(),
             media_scan: None,
             vj: Default::default(),
+            vj_take: Default::default(),
             control: Default::default(),
             modulation: Default::default(),
         }

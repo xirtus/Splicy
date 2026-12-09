@@ -16,6 +16,7 @@
 <p>
   <a href="#-visual-showcase">Showcase</a> •
   <a href="#-two-workstations-in-one-engine">NLE vs. Live VJ</a> •
+  <a href="#-ai--mcp-control-splicy-studio---mcp">AI & MCP</a> •
   <a href="#-workspaces--tools-guide">Workspaces & Tools</a> •
   <a href="#-open-ecosystem--compatible-standards">Open Standards</a> •
   <a href="#-releases--downloads">Downloads</a> •
@@ -47,11 +48,57 @@ Splicy Studio unifies **post-production editing** and **live visual performance*
 | **Inspiration** | Premiere Pro, Final Cut Pro, Kdenlive, Shotcut | Resolume Arena, ArKaos GrandVJ, openVJ |
 | **Core Workflow** | Non-destructive magnetic timeline with ripple, roll, slip, slide, speed ramping & multi-track editing | 4–8 layer clip trigger matrix with keyboard shortcuts, column launch, and instant deck switching |
 | **Mixing & Compositing** | Multi-track compositing, 84+ transitions, 111+ video effects, keying, motion stabilization | Hardware-style **A/B crossfader**, per-layer blend modes, live **ChromaKey** & **LumaKey** |
-| **Timing & Reactivity** | Frame-accurate timecode, time remapping, optical/keyframe curves | **BPM tap-tempo**, beat-quantized clip triggers, and real-time **audio-reactive modulation** |
-| **Color & Shaders** | Lumetri 3-way color wheels, RGB/luma curves, HSL Secondary, `.cube`/`.3dl` LUTs, `/color-look`, live scopes | Live Augmentation FX rack (RGB Split/Glitch, CRT/VHS Scanlines, Kaleidoscope, Pixelate, Strobe, Edge Glow) & **Vidvox ISF (`.fs`)** shader metadata |
-| **Audio & Mastering** | Essential Sound, 55+ audio effects, **Moan `SXST` v1** stem round-trip, Voice Cleanup (20% dry mix), `-14 LUFS` normalizer, 3–30 band EQs | Real-time audio FFT/envelope analysis driving layer opacity, shader uniforms, and strobe triggers |
-| **Spatial Output** | Broadcast & web mastering (H.264, AV1, WebM VP9/Opus) + NLE interchange | **4-corner projection mapping warp** for live stages, LED walls, and architectural surfaces |
-| **Automation & AI** | Transcript Polish (Remove Restarts, Fix Word) & **Splicy Smart Actions** (`/skills`) | Macro triggers, deck presets, and instant scene-column launches |
+| **Timing & Reactivity** | Frame-accurate timecode, time remapping, optical/keyframe curves | **BPM tap-tempo**, beat-quantized clip triggers, **Live Clip Scratch/Loop**, and **Universal Modulation Matrix** driven by a **6-band Live FFT Bus** |
+| **Color & Shaders** | Lumetri 3-way color wheels, RGB/luma curves, HSL Secondary, `.cube`/`.3dl` LUTs, `/color-look`, live scopes | Single-shader fused **`EffectGraph`** GPU pipeline, live **`naga` ISF→WGSL** shader execution, **HAP/BC1/BC3** playback, and 6 **3D SDF Fractals** |
+| **Audio & Mastering** | Essential Sound, 55+ audio effects, **Moan `SXST` v1** stem round-trip, Voice Cleanup (20% dry mix), `-14 LUFS` normalizer, 3–30 band EQs | **6-band Live FFT Audio Bus** (`vj.feedAudioPcm`) & Moan stem-reactive modulation driving opacity, shader uniforms, and strobe triggers |
+| **Spatial Output** | Broadcast & web mastering (H.264, AV1, WebM VP9/Opus) + NLE interchange + **16-language localization** | **4-corner projection mapping warp** for live stages, LED walls, and architectural surfaces |
+| **Automation & AI** | Transcript Polish (Remove Restarts, Fix Word), **16 Splicy Smart Actions**, & native **MCP Server (`--mcp`)** | **Live GUI Stage Bridge (`--listen` / `--connect`)**, 6 hybrid VJ-NLE Smart Actions, and MIDI 1.0 / OSC 1.0 Learn |
+
+---
+
+## 🤖 AI & MCP Control (`splicy-studio --mcp`)
+
+Splicy Studio includes a **native built-in Model Context Protocol (MCP) server** — no sidecars or external plugins required. Let any MCP-compatible AI agent edit timelines, build live VJ sets, patch audio-reactive modulation, compile ISF shaders to WGSL, or run any of Splicy's **16 Smart Actions** directly.
+
+### Drop-In MCP Configuration
+
+```json
+{
+  "mcpServers": {
+    "splicy-studio": {
+      "command": "splicy-studio",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+### Live GUI Stage Bridge (`--listen` / `--connect`)
+
+Drive an interactive Splicy Studio window live on stage or in the cutting room over localhost TCP:
+
+```sh
+# 1. Start Splicy Studio GUI with the live control bridge
+splicy-studio --listen 127.0.0.1:7070
+
+# 2. Connect the MCP stdio server to your running GUI session
+splicy-studio --mcp --connect 127.0.0.1:7070
+```
+
+The server exposes **6 curated MCP tools** (`splicy_smart_action`, `splicy_vj_live`, `splicy_mod_patch`, `splicy_gpu_shader`, `splicy_timeline_audio`, `splicy_run_command`), **4 live resources**, and **4 workflow prompts**.
+
+### Hybrid VJ-NLE Smart Actions (6 New)
+
+Alongside Splicy's 10 linear NLE Smart Actions (`/clean-up-audio`, `/even-levels`, `/duck-music`, `/color-look`, `/brand-style`, `/transitions`, `/auto-multicam`, `/beat-cut`, `/vertical-shorts`, `/lip-sync`), 6 new hybrid actions bridge live performance and post-production:
+
+| Smart Action | What It Does |
+| :--- | :--- |
+| **`/vj-build-set`** | Auto-populates a BPM-synced multi-layer VJ clip matrix, column scenes, and blend/keying stack from project media or a vibe prompt |
+| **`/vj-record-to-timeline`** | Records live VJ clip triggers, A/B crossfader moves, FX tweaks, and 3D SDF fractal morphs straight into editable NLE timeline clips & keyframes |
+| **`/vj-vibe-look`** | Synthesizes a unified stage aesthetic combining a Lumetri color grade/LUT, live Augmentation FX rack, and 3D SDF fractal world |
+| **`/vj-audio-react`** | Patches the **6-band Live FFT Bus** through the **Universal Modulation Matrix** to drive crossfader, opacity, FX intensity, and fractal morphs |
+| **`/vj-stem-reactive`** | Routes separated **Moan** audio stems (drums, bass, vocals, synth) to dedicated visual modulation targets for instrument-aware stage reactions |
+| **`/vj-auto-shorts`** | Finds peak energy drops in a recorded VJ performance and auto-cuts beat-synced 9:16 vertical shorts (`1080×1920`) |
 
 ---
 
@@ -61,7 +108,7 @@ Splicy Studio unifies **post-production editing** and **live visual performance*
 Splicy's NLE workspace is built for speed and precision on long-form edits, documentaries, podcasts, and music videos:
 - **Non-destructive magnetic timeline** with linked A/V clips, multi-track video/audio layering, markers, and compound edits.
 - **84+ transitions** and **111+ video effects**, including transforms, motion stabilization, time remapping, and matte keying.
-- **Zero-latency UI** rendered via `egui` / `sex-egui` with deterministic frame evaluation.
+- **Zero-latency UI** rendered via `egui` / `sex-egui` with deterministic frame evaluation and **16-language localization**.
 
 ### 2. 📝 Transcript Polish & Splicy Smart Actions
 Edit video like a document — powered by integrated speech alignment and native Splicy Studio slash commands:
@@ -95,16 +142,13 @@ Broadcast-ready audio post-production without leaving Splicy — plus lossless r
 Switch to **Live VJ Mode** to turn Splicy Studio into a stage-ready visual instrument:
 - **4–8 Layer Clip Trigger Matrix**: launch individual loops or entire horizontal columns via mouse or keyboard hotkeys.
 - **A/B Crossfader**: assign any layer to Bus A or Bus B and mix smoothly between live visual stacks.
-- **BPM Tap-Tempo & Audio-Reactive Modulation**: tap to lock the global clock and modulate opacity, zoom, glitch intensity, or shader parameters from live audio energy.
+- **BPM Tap-Tempo, Live Clip Scratch/Loop & Audio-Reactive Modulation**: lock the global clock, scratch and ping-pong loop clips in real time (`vj.setTransport` / `vj.scratch`), and patch the **6-band Live FFT Bus** through the **Universal Modulation Matrix** to modulate opacity, zoom, glitch intensity, or shader uniforms.
 - **Per-Layer Blending & Keying**: Add, Multiply, Screen, Overlay, Difference, and live **ChromaKey** / **LumaKey** directly on stage layers.
-- **Live Augmentation FX Rack**:
-  - `RGB Split / Glitch`
-  - `CRT / VHS Scanlines`
-  - `Kaleidoscope`
-  - `Pixelate`
-  - `Strobe`
-  - `Edge Glow`
-- **Vidvox ISF (`.fs`) Shader Support**: parse and expose ISF JSON metadata headers (`INPUTS`, `PASSES`, `CATEGORIES`) as live controllable parameters.
+- **GPU-Accelerated FX, HAP & Shaders**:
+  - **Single-Shader `EffectGraph` Fusion**: compiles chained Live Augmentation FX (`RGB Split / Glitch`, `CRT / VHS Scanlines`, `Kaleidoscope`, `Pixelate`, `Strobe`, `Edge Glow`) and color grades into a single WGSL compute pass.
+  - **Live `naga` ISF → WGSL Execution**: parses Vidvox ISF (`.fs`) metadata headers (`INPUTS`, `PASSES`, `CATEGORIES`) and compiles GLSL directly to native WGSL on the fly.
+  - **Pure-Rust HAP / BC1 / BC3 Playback**: low-overhead GPU-compressed texture playback for high-resolution stage loops.
+  - **6 Real-Time 3D SDF Fractals**: Mandelbulb, Mandelbox Cathedral, KIFS Kaleidoscope, Menger Sponge Lattice, Apollonian Gasket, and Liquid Chrome Tunnel with audio-reactive morphing and feedback.
 - **4-Corner Projection Mapping Warp**: interactively pin output corners to align visuals onto physical screens, stages, and architectural surfaces.
 
 ### 6. 🔄 Open Interchange & Delivery Formats
