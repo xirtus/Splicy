@@ -55,12 +55,15 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       # Splicy Studio references SexOS workspace crates via relative path (../../crates/sex-egui).
+      # Sparse-checkout only `crates` so Windows/macOS/Linux skip unrelated OS/kernel files.
       - name: Checkout SexOS workspace
         uses: actions/checkout@v4
         with:
           repository: Xaebia/sexos
           path: sexos
           submodules: false
+          sparse-checkout: |
+            crates
 
       - name: Checkout Splicy Studio
         uses: actions/checkout@v4
