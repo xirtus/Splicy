@@ -48,5 +48,67 @@ fn real_gpu_wgsl_compute_runs_vj_fx_and_blend_compositing() {
     if gpu.is_hardware_gpu() {
         assert_eq!(gpu.gpu_frames, 9, "all 9 passes should have executed on hardware GPU");
         assert_eq!(gpu.cpu_fallback_frames, 0);
+        assert!(gpu.pool_hits() > 0, "VRAM pool should reuse persistent buffers across passes");
     }
+
+    // 5. Phase 1: Fused single-pass Planar YUV420 -> Linear RGB -> Grade -> 3D LUT -> ChromaKey -> Blend megakernel
+    let (w, h) = (32usize, 32usize);
+    let y = vec![180u8; w * h];
+    let u = vec![128u8; (w / 2) * (h / 2)];
+    let v = vec![128u8; (w / 2) * (h / 2)];
+    let grade = filmcraft_gpu::MegakernelGrade {
+        exposure: 0.25,
+        contrast: 0.15,
+        saturation: 1.1,
+        temperature: 0.1,
+        ..Default::default()
+    };
+    let fused = gpu.run_fused_yuv420_grade(&y, &u, &v, w, h, &grade, None);
+    assert_eq!((fused.w, fused.h), (w, h));
+    assert!(fused.px.iter().all(|x| x.is_finite()));
+
+    // 6. Phase 2 & 3: SexOS SASOS Zero-Copy DMA Ring & SXGP Compute Packet
+    let ring = filmcraft_gpu::sexos_gpu::SexDmaFrameRing::new(
+        3840,
+        2160,
+        filmcraft_gpu::sexos_gpu::FramePixelFormat::Yuv420p8,
+        0,
+        0x1000_0000,
+        None,
+    )
+    .unwrap();
+    assert_eq!(ring.slot_count(), 10);
+
+    let pkt = filmcraft_gpu::sexos_gpu::SexGpuComputePacket::from_gpu_op(
+        filmcraft_gpu::sexos_gpu::SexGpuTarget::NvidiaQmd,
+        7,
+        3840,
+        2160,
+        0x2000_0000,
+        0,
+        0x3000_0000,
+        1,
+        GpuOp::RgbSplit { offset_px: 4.0, angle_deg: 0.0 },
+    );
+    let enc = pkt.encode();
+    let dec = filmcraft_gpu::sexos_gpu::SexGpuComputePacket::decode(&enc).unwrap();
+    assert_eq!(dec.width, 3840);
+    assert_eq!(dec.fence_seq, 1);
+
+    // 7. Phase 4: Content-Addressed PlanCache & Smart GOP Stream-Copy Export Planner
+    let cache = filmcraft_engine::render::plan_cache::PlanCache::new(64 * 1024 * 1024);
+    let fp = filmcraft_engine::render::plan_cache::PlanFingerprint::from_bytes(b"frame-42-grade-v1");
+    assert!(cache.get(fp).is_none());
+    cache.insert(fp, std::sync::Arc::new(fused.clone()));
+    assert!(cache.get(fp).is_some());
+    assert_eq!(cache.hits(), 1);
+
+    let mut s = filmcraft_engine::Session::default();
+    let (proj, seq_id) = filmcraft_engine::demo::demo_project(&s.media);
+    s.project = std::sync::Arc::new(proj);
+    s.state.active_sequence = Some(seq_id);
+    let seq = s.active_sequence().unwrap();
+    let smart = filmcraft_engine::export::smart_copy::analyze_smart_copy(seq, &s.project, "h264", 1920, 1080);
+    assert!(!smart.spans.is_empty());
+    assert!(smart.estimated_speedup() >= 1.0);
 }

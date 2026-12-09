@@ -28,6 +28,7 @@ mod pipeline;
 pub mod presets;
 mod raster;
 pub mod settings;
+pub mod smart_copy;
 pub mod still;
 pub use audio_out::LoudnessReport;
 pub use job::{Exporter, Step, stepped};
