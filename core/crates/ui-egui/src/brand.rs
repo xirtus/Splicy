@@ -30,7 +30,7 @@ pub fn set_mark(image: egui::ColorImage) {
 /// or `None` when no mark was given.
 pub fn paint_mark(ui: &egui::Ui, left_center: egui::Pos2, height: f32) -> Option<egui::Rect> {
     let image = MARK.get()?;
-    let id = egui::Id::new("splicy-brand-mark");
+    let id = egui::Id::unique("splicy-brand-mark");
     let texture = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
         let t = ui.ctx().load_texture("splicy-brand-mark", image.clone(), egui::TextureOptions::LINEAR);
         ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));

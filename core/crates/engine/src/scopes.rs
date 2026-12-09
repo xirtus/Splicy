@@ -112,6 +112,7 @@ fn scopes_read(s: &mut Session, p: &Value) -> Result<Value> {
                 v
             }
             scopes::Computed::Vectorscope(vs) => vectorscope_json(&vs, npeaks),
+            scopes::Computed::Cie(g) => json!(summary::cie_summary(&g, npeaks, 0.0)),
         };
         out[k.name()] = v;
     }
@@ -124,7 +125,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
         label: "Read Video Scopes",
         menu: &[],
         shortcut: None,
-        params: r#"{"scopes":["waveform","parade","histogram","vectorscopeYuv","vectorscopeHls"]?,"waveformType":"rgb|luma|yc|ycNoChroma"?,"paradeType":"rgb|yuv|rgbWhite"?,"colorSpace":"auto|601|709|2100"?,"clamp":bool=true,"columns":n=8,"peaks":n=8,"bins":bool=true,"scale":0.5,"time":ticks?|"frame"|"seconds"|"timecode"}"#,
+        params: r#"{"scopes":["waveform","parade","histogram","vectorscopeYuv","vectorscopeHls","cie"]?,"waveformType":"rgb|luma|yc|ycNoChroma"?,"paradeType":"rgb|yuv|rgbWhite"?,"colorSpace":"auto|601|709|2100"?,"clamp":bool=true,"columns":n=8,"peaks":n=8,"bins":bool=true,"scale":0.5,"time":ticks?|"frame"|"seconds"|"timecode"}"#,
         enabled: has_seq,
         run: scopes_read,
         journal: false,

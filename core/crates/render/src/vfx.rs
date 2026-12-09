@@ -546,6 +546,52 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) -> bool {
         "echo" => temporal::echo(img, e, cx),
         "warp_stabilizer" => temporal::warp_stabilizer(img, e, cx),
         "auto_reframe" => temporal::auto_reframe(img, e, cx),
+        // Live VJ / retro / projection / frei0r effects
+        "vj_rgb_split" => {
+            let offset = fv(e, "offset_px", cx) * cx.px_scale;
+            let angle = fv(e, "angle_deg", cx);
+            *img = crate::vj_fx::apply_rgb_split(img, offset, angle);
+        }
+        "crt_vhs" => {
+            let scan = fv(e, "scanlines", cx);
+            let tracking = fv(e, "tracking", cx) * 12.0 * cx.px_scale;
+            *img = crate::vj_fx::apply_crt_vhs(img, scan, tracking, cx.seconds as f32);
+        }
+        "vj_kaleidoscope" => {
+            let segs = fv(e, "segments", cx).round().clamp(2.0, 16.0) as u32;
+            let rot = fv(e, "rotation_deg", cx);
+            *img = crate::vj_fx::apply_kaleidoscope(img, segs, rot);
+        }
+        "neon_edge_glow" => {
+            let threshold = fv(e, "threshold", cx);
+            let glow_color = lin(cv(e, "glow_color", cx));
+            let mix = fv(e, "mix", cx);
+            *img = crate::vj_fx::apply_edge_glow(img, threshold, glow_color, mix);
+        }
+        "vj_pixelate" => {
+            let block = (fv(e, "block_size", cx) * cx.px_scale).round().clamp(1.0, 256.0) as u32;
+            *img = crate::vj_fx::apply_pixelate(img, block);
+        }
+        "strobe_flash" => {
+            crate::vj_fx::apply_strobe(img, fv(e, "intensity", cx), bv(e, "invert"));
+        }
+        "quad_warp" => {
+            let corners = [
+                [fv(e, "tl_x", cx), fv(e, "tl_y", cx)],
+                [fv(e, "tr_x", cx), fv(e, "tr_y", cx)],
+                [fv(e, "br_x", cx), fv(e, "br_y", cx)],
+                [fv(e, "bl_x", cx), fv(e, "bl_y", cx)],
+            ];
+            *img = crate::vj_fx::apply_quad_warp(img, corners);
+        }
+        "live_chroma_key" => {
+            let key_rgb = lin(cv(e, "key_color", cx));
+            crate::vj_fx::apply_chroma_key(img, key_rgb, fv(e, "similarity", cx), fv(e, "smoothness", cx), fv(e, "spill", cx));
+        }
+        "live_luma_key" => {
+            crate::vj_fx::apply_luma_key(img, fv(e, "min_luma", cx), fv(e, "max_luma", cx), fv(e, "smoothness", cx), bv(e, "invert"));
+        }
+        "frei0r_halftone" => halftone_dots(img, e, cx),
         // Text
         "simple_text" => text::simple_text(img, e, cx),
         "metadata_burnin" => text::metadata_burnin(img, e, cx),
@@ -553,4 +599,49 @@ pub fn apply(img: &mut Image, e: &EffectInstance, cx: &FxCtx) -> bool {
         _ => return false,
     }
     true
+}
+
+/// Deterministic halftone dot screen (frei0r-style) operating in premultiplied linear space.
+fn halftone_dots(img: &mut Image, e: &EffectInstance, cx: &FxCtx) {
+    if img.w == 0 || img.h == 0 {
+        return;
+    }
+    let raw_mix = fv(e, "mix", cx);
+    let mix = if raw_mix.is_finite() { raw_mix.clamp(0.0, 1.0) } else { 1.0 };
+    if mix <= 0.0 {
+        return;
+    }
+    let raw_cell = fv(e, "cell_size", cx) * cx.px_scale;
+    let cell = if raw_cell.is_finite() { raw_cell.clamp(2.0, 256.0) } else { 8.0 };
+    let inv_cell = 1.0 / cell;
+    let max_radius = cell * 0.55;
+    let src = img.clone();
+    let w = img.w;
+
+    img.px.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let py = y as f32 + 0.5;
+        let cy = ((py * inv_cell).floor() + 0.5) * cell;
+        let dy = py - cy;
+        for x in 0..w {
+            let px = x as f32 + 0.5;
+            let cx_pos = ((px * inv_cell).floor() + 0.5) * cell;
+            let dx = px - cx_pos;
+            let cell_px = src.sample_bilinear_clamped(cx_pos, cy);
+            let a = cell_px[3].clamp(0.0, 1.0);
+            let dot = if a <= 1e-6 {
+                0.0
+            } else {
+                let straight = [cell_px[0] / a, cell_px[1] / a, cell_px[2] / a];
+                let disp_luma = luma(enc(straight)).clamp(0.0, 1.0);
+                let radius = disp_luma.sqrt() * max_radius;
+                let dist = dx.hypot(dy);
+                1.0 - smoothstep(radius - 0.75, radius + 0.75, dist)
+            };
+            let dst = &mut row[x * 4..x * 4 + 4];
+            for k in 0..3 {
+                let ht = cell_px[k] * dot;
+                dst[k] += (ht - dst[k]) * mix;
+            }
+        }
+    });
 }

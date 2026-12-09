@@ -27,7 +27,32 @@ pub struct Builtin {
 enum BuiltinKind {
     LogTo709(ColorSpace),
     Look(u32),
+    Cinematic(&'static str),
 }
+
+/// Curated cinematic built-in 33³ `.cube` LUTs: `(id, label, LookGrade prompt)`.
+const CINEMATIC_LUTS: &[(&str, &str, &str)] = &[
+    ("cine-kodak-2383", "Cinema: Kodak 2383", "kodak 35mm cinematic warm film"),
+    ("cine-fuji-3513", "Cinema: Fuji 3513", "cool film soft clean analog"),
+    ("cine-teal-and-orange", "Cinema: Teal & Orange", "teal and orange blockbuster bold"),
+    ("cine-golden-hour", "Cinema: Golden Hour", "golden hour warm soft dreamy"),
+    ("cine-faded-film", "Cinema: Faded Film", "faded film matte nostalgic"),
+    ("cine-moody-noir", "Cinema: Moody Noir", "moody noir dark film"),
+    ("cine-crisp-daylight", "Cinema: Crisp Daylight", "crisp daylight clean bright"),
+    ("cine-vintage-70s", "Cinema: Vintage 70s", "vintage retro warm faded 35mm"),
+    ("cine-cyber-neon", "Cinema: Cyber Neon", "cool vibrant punchy cinematic"),
+    ("cine-warm-documentary", "Cinema: Warm Documentary", "warm analog clean gentle"),
+    ("cine-cool-nordic", "Cinema: Cool Nordic", "cool icy muted moody"),
+    ("cine-pastel-dream", "Cinema: Pastel Dream", "pastel dreamy bright soft"),
+    ("cine-high-contrast-bw", "Cinema: High-Contrast B&W", "high contrast b&w crisp"),
+    ("cine-bleach-bypass", "Cinema: Bleach Bypass", "desaturated high contrast moody dramatic"),
+    ("cine-matte-cinema", "Cinema: Matte Cinema", "matte cinematic soft muted"),
+    ("cine-sunset-glow", "Cinema: Sunset Glow", "sunset vibrant golden warm"),
+    ("cine-studio-portrait", "Cinema: Studio Portrait", "soft clean bright gentle"),
+    ("cine-emerald-forest", "Cinema: Emerald Forest", "moody film vibrant cool"),
+    ("cine-desert-amber", "Cinema: Desert Amber", "amber warm punchy vintage"),
+    ("cine-midnight-blue", "Cinema: Midnight Blue", "dark blue icy moody cinematic"),
+];
 
 /// Built-in LUTs offered in the Input LUT menu (camera conversions) and the Look menu.
 pub fn builtins() -> &'static [Builtin] {
@@ -44,6 +69,9 @@ pub fn builtins() -> &'static [Builtin] {
             .unwrap_or(&[]);
         for (i, name) in looks.iter().enumerate().skip(1) {
             v.push(Builtin { id: format!("look-{}", slug(name)), label: (*name).to_string(), kind: BuiltinKind::Look(i as u32) });
+        }
+        for &(id, label, prompt) in CINEMATIC_LUTS {
+            v.push(Builtin { id: id.to_string(), label: label.to_string(), kind: BuiltinKind::Cinematic(prompt) });
         }
         v
     })
@@ -75,6 +103,7 @@ impl Builtin {
                 Lut3d::from_fn(33, |c| t.convert(c).map(|v| filmcraft_color::linear_to_srgb(v.clamp(0.0, 1.0))))
             }
             BuiltinKind::Look(n) => Lut3d::from_fn(33, |c| crate::effects::apply_look(n, c).map(|v| v.clamp(0.0, 1.0))),
+            BuiltinKind::Cinematic(prompt) => filmcraft_color::LookGrade::from_prompt(prompt).to_lut3d(&self.label, 33),
         };
         cube.title = format!("Splicy {}", self.label);
         Lut::from_cube(cube)
@@ -215,5 +244,25 @@ mod tests {
             text: "#".repeat(MAX_LUT_TEXT_BYTES + 1).into(),
         });
         assert!(resolve(Some(&p), "lib:too-big").is_none());
+    }
+
+    #[test]
+    fn cinematic_builtins_generate_and_resolve() {
+        assert_eq!(CINEMATIC_LUTS.len(), 20);
+        for &(id, label_str, _) in CINEMATIC_LUTS {
+            assert!(id.starts_with("cine-"), "expected cine- prefix: {id}");
+            assert!(input_builtins().all(|b| b.id != id), "{id} should not appear in input_builtins");
+            let spec = format!("builtin:{id}");
+            let lut = resolve(None, &spec).unwrap_or_else(|| panic!("missing builtin {id}"));
+            let out = lut.apply([0.4, 0.5, 0.6]);
+            assert!(out.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "{id}: {out:?}");
+            assert_eq!(label(None, &spec), label_str);
+            let cube = lut.to_cube();
+            assert!(cube.contains("LUT_3D_SIZE 33"), "{id}: expected 33^3 cube");
+        }
+        // Monochrome cinematic LUTs actually desaturate
+        let bw = resolve(None, "builtin:cine-high-contrast-bw").unwrap();
+        let c = bw.apply([0.8, 0.3, 0.2]);
+        assert!((c[0] - c[1]).abs() < 1e-3 && (c[1] - c[2]).abs() < 1e-3, "B&W LUT not neutral: {c:?}");
     }
 }

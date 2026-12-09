@@ -68,7 +68,7 @@ impl Default for ScopesState {
 pub type ScopePreset = (&'static str, &'static [ScopeKind], WaveformType, ParadeType, Scale, bool);
 
 /// The Presets submenu (our own names).
-pub const SCOPE_PRESETS: [ScopePreset; 8] = {
+pub const SCOPE_PRESETS: [ScopePreset; 9] = {
     use ScopeKind::*;
     [
         ("Waveform (RGB)", &[Waveform], WaveformType::Rgb, ParadeType::Rgb, Scale::Bits8, true),
@@ -79,6 +79,7 @@ pub const SCOPE_PRESETS: [ScopePreset; 8] = {
         ("Four Scopes (YUV, float, no clamp)", &[VectorscopeYuv, Histogram, Parade, Waveform], WaveformType::Yc, ParadeType::Yuv, Scale::Float, false),
         ("Four Scopes (RGB, 8 bit)", &[VectorscopeYuv, Histogram, Parade, Waveform], WaveformType::Rgb, ParadeType::Rgb, Scale::Bits8, true),
         ("HLS Vectorscope + Histogram", &[VectorscopeHls, Histogram], WaveformType::Rgb, ParadeType::Rgb, Scale::Bits8, true),
+        ("CIE Chromaticity + Waveform", &[Cie, Waveform], WaveformType::Rgb, ParadeType::Rgb, Scale::Bits8, true),
     ]
 };
 

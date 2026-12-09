@@ -1019,7 +1019,112 @@ pub(super) fn defs() -> Vec<EffectDef> {
         ),
     ];
     v.extend(immersive());
+    v.extend(vj_effects());
     v
+}
+
+/// Live VJ, retro, projection-mapping, and frei0r-style keyframable video effects.
+fn vj_effects() -> Vec<EffectDef> {
+    vec![
+        video(
+            "vj_rgb_split",
+            "RGB Split / Glitch",
+            STYLIZE,
+            vec![
+                fs("offset_px", "Offset", 6.0, (0.0, 60.0), (0.0, 60.0), "px", 1),
+                fs("angle_deg", "Angle", 0.0, (0.0, 360.0), (0.0, 360.0), "°", 1),
+            ],
+        ),
+        video(
+            "crt_vhs",
+            "CRT / VHS Scanlines",
+            STYLIZE,
+            vec![
+                fs("scanlines", "Scanlines", 0.45, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("tracking", "Tracking", 0.25, (0.0, 1.0), (0.0, 1.0), "", 2),
+            ],
+        ),
+        video(
+            "vj_kaleidoscope",
+            "Kaleidoscope",
+            DISTORT,
+            vec![
+                fs("segments", "Segments", 6.0, (2.0, 16.0), (2.0, 16.0), "", 0),
+                fs("rotation_deg", "Rotation", 0.0, (0.0, 360.0), (0.0, 360.0), "°", 1),
+            ],
+        ),
+        video(
+            "neon_edge_glow",
+            "Neon Edge Glow",
+            STYLIZE,
+            vec![
+                fs("threshold", "Threshold", 0.25, (0.0, 1.0), (0.0, 1.0), "", 2),
+                col("glow_color", "Glow Color", [0.0, 1.0, 1.0, 1.0]),
+                fs("mix", "Mix", 0.75, (0.0, 1.0), (0.0, 1.0), "", 2),
+            ],
+        ),
+        video(
+            "vj_pixelate",
+            "Pixelate / Mosaic (Live)",
+            STYLIZE,
+            vec![fs("block_size", "Block Size", 12.0, (1.0, 64.0), (1.0, 64.0), "px", 0)],
+        ),
+        video(
+            "strobe_flash",
+            "Strobe Flash",
+            STYLIZE,
+            vec![
+                fs("intensity", "Intensity", 0.5, (0.0, 1.0), (0.0, 1.0), "", 2),
+                b("invert", "Invert", false),
+            ],
+        ),
+        video(
+            "quad_warp",
+            "4-Corner Projection Warp",
+            PERSPECTIVE,
+            vec![
+                fs("tl_x", "Top Left X", 0.0, (-1.0, 2.0), (0.0, 1.0), "", 3),
+                fs("tl_y", "Top Left Y", 0.0, (-1.0, 2.0), (0.0, 1.0), "", 3),
+                fs("tr_x", "Top Right X", 1.0, (-1.0, 2.0), (0.0, 1.0), "", 3),
+                fs("tr_y", "Top Right Y", 0.0, (-1.0, 2.0), (0.0, 1.0), "", 3),
+                fs("br_x", "Bottom Right X", 1.0, (-1.0, 2.0), (0.0, 1.0), "", 3),
+                fs("br_y", "Bottom Right Y", 1.0, (-1.0, 2.0), (0.0, 1.0), "", 3),
+                fs("bl_x", "Bottom Left X", 0.0, (-1.0, 2.0), (0.0, 1.0), "", 3),
+                fs("bl_y", "Bottom Left Y", 1.0, (-1.0, 2.0), (0.0, 1.0), "", 3),
+            ],
+        ),
+        video(
+            "live_chroma_key",
+            "Live ChromaKey",
+            KEYING,
+            vec![
+                col("key_color", "Key Color", [0.0, 1.0, 0.0, 1.0]),
+                fs("similarity", "Similarity", 0.32, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("smoothness", "Smoothness", 0.12, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("spill", "Spill Suppression", 0.5, (0.0, 1.0), (0.0, 1.0), "", 2),
+            ],
+        ),
+        video(
+            "live_luma_key",
+            "Live LumaKey",
+            KEYING,
+            vec![
+                fs("min_luma", "Min Luma", 0.08, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("max_luma", "Max Luma", 1.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("smoothness", "Smoothness", 0.06, (0.0, 1.0), (0.0, 1.0), "", 2),
+                b("invert", "Invert", false),
+            ],
+        ),
+        video(
+            "frei0r_halftone",
+            "Halftone Dots",
+            STYLIZE,
+            vec![
+                fs("cell_size", "Cell Size", 8.0, (2.0, 32.0), (2.0, 32.0), "px", 1),
+                fs("mix", "Mix", 1.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+            ],
+        ),
+    ]
 }
 
 /// Parameter values written when Ultra Key's Setting is Default, Relaxed or Aggressive.
@@ -1155,6 +1260,16 @@ pub(super) fn apply_badges(v: &mut [EffectDef]) {
                 | "spin"
                 | "wiggle"
                 | "proc_amp"
+                | "vj_rgb_split"
+                | "crt_vhs"
+                | "vj_kaleidoscope"
+                | "neon_edge_glow"
+                | "vj_pixelate"
+                | "strobe_flash"
+                | "quad_warp"
+                | "live_chroma_key"
+                | "live_luma_key"
+                | "frei0r_halftone"
         ) || folder == "Lights & Glows";
         let yuv = matches!(id, "proc_amp" | "lumetri" | "video_limiter" | "black_white" | "alpha_adjust" | "luma_key" | "track_matte");
         let accel = match e.category.first().copied() {
@@ -1271,10 +1386,22 @@ mod tests {
         }
         assert_eq!(n, 93);
         assert_eq!(CATALOGUE.len(), 16);
-        // nothing else sits in the current folders
+        // nothing else sits in the current folders (apart from our VJ/frei0r extensions)
+        const VJ_EXTRAS: &[&str] = &[
+            "vj_rgb_split",
+            "crt_vhs",
+            "vj_kaleidoscope",
+            "neon_edge_glow",
+            "vj_pixelate",
+            "strobe_flash",
+            "quad_warp",
+            "live_chroma_key",
+            "live_luma_key",
+            "frei0r_halftone",
+        ];
         for d in effect_defs().iter().filter(|d| d.kind == EffectKind::Video && d.category.first() == Some(&"Video Effects")) {
             let f = d.category[1];
-            if f == "Obsolete" {
+            if f == "Obsolete" || VJ_EXTRAS.contains(&d.id) {
                 continue;
             }
             let listed = CATALOGUE.iter().any(|(cf, names)| *cf == f && names.contains(&d.name));

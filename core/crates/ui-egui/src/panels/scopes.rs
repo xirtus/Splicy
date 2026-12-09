@@ -428,6 +428,19 @@ fn draw_one(app: &mut FilmcraftApp, ui: &mut egui::Ui, cell: Rect, k: ScopeKind,
             }
             ui.painter().text(cell.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, k.label(), Tokens::ui(9.0), Color32::from_gray(110));
         }
+        ScopeKind::Cie => {
+            let side = (cell.width().min(cell.height()) - 20.0).max(8.0);
+            let sq = Rect::from_center_size(cell.center(), vec2(side, side));
+            let tex = cached_texture(&ctx, slot, key, || {
+                let g = sc::cie_chromaticity(&sf.signal, p.vector_size);
+                sc::paint::cie_chromaticity(&g, gain)
+            });
+            cie_graticule(ui, sq);
+            if let Some(tex) = tex {
+                ui.painter().image(tex.id(), sq, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            ui.painter().text(cell.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, crate::i18n::t(k.label()), Tokens::ui(9.0), Color32::from_gray(110));
+        }
     }
 }
 
@@ -543,4 +556,25 @@ fn vector_graticule(ui: &egui::Ui, sq: Rect, space: ColorSpace, targets: Targets
             }
         }
     }
+}
+
+/// Subtle axis grid and gamut labels behind the CIE 1931 xy chromaticity texture.
+fn cie_graticule(ui: &egui::Ui, sq: Rect) {
+    let painter = ui.painter();
+    let at = |x: f32, y: f32| pos2(sq.min.x + (x / sc::CIE_MAX_X) * sq.width(), sq.max.y - (y / sc::CIE_MAX_Y) * sq.height());
+    painter.rect_stroke(sq, 0.0, Stroke::new(1.0, GRATICULE), egui::StrokeKind::Inside);
+    for step in [0.2f32, 0.4, 0.6] {
+        let x = at(step, 0.0).x;
+        painter.line_segment([pos2(x, sq.min.y), pos2(x, sq.max.y)], Stroke::new(1.0, GRATICULE));
+        let y = at(0.0, step).y;
+        painter.line_segment([pos2(sq.min.x, y), pos2(sq.max.x, y)], Stroke::new(1.0, GRATICULE));
+    }
+    let y08 = at(0.0, 0.8).y;
+    painter.line_segment([pos2(sq.min.x, y08), pos2(sq.max.x, y08)], Stroke::new(1.0, GRATICULE));
+    let d65 = at(sc::CIE_D65[0], sc::CIE_D65[1]);
+    painter.text(d65 + vec2(6.0, -6.0), Align2::LEFT_BOTTOM, "D65", Tokens::ui(8.0), Color32::from_gray(120));
+    let g709 = at(sc::CIE_REC709_PRIMARIES[1][0], sc::CIE_REC709_PRIMARIES[1][1]);
+    painter.text(g709 + vec2(4.0, -2.0), Align2::LEFT_BOTTOM, "709", Tokens::ui(8.0), Color32::from_gray(115));
+    let g2020 = at(sc::CIE_REC2020_PRIMARIES[1][0], sc::CIE_REC2020_PRIMARIES[1][1]);
+    painter.text(g2020 + vec2(4.0, -2.0), Align2::LEFT_BOTTOM, "2020", Tokens::ui(8.0), Color32::from_gray(95));
 }

@@ -1,8 +1,9 @@
-//! Restoration: DeHum (harmonic notch comb) and DeNoise (STFT spectral gating).
+//! Restoration: DeHum (harmonic notch comb), DeNoise (STFT spectral gating),
+//! and VoiceCleanup (unified voice chain with 22-band Perceptual ERB RNNoise-style suppressor).
 
 use super::stft::{Pairing, Plan, Spectral, StftChannel, fft_size, stream};
 use crate::biquad::{Biquad, Coeffs, FilterType};
-use crate::{AudioEffect, ParamSpec, ParamValues, Smoothed, Unit, block_len, db_to_gain, param_plumbing};
+use crate::{AudioEffect, ParamSpec, ParamValues, Smoothed, Unit, block_len, db_to_gain, flush32, param_plumbing};
 
 const MAX_HARMONICS: usize = 10;
 
@@ -264,13 +265,335 @@ impl AudioEffect for DeNoise {
 
 // ---------------------------------------------------------------------------------------------
 
+/// Number of critical bands (RNNoise / Opus 22-band Bark/ERB layout, 0–20 kHz).
+const ERB_BANDS: usize = 22;
+
+/// Critical-band edge/center frequencies in Hz (RNNoise 22-band Bark/ERB scale).
+const ERB_BAND_HZ: [f32; ERB_BANDS] = [
+    0.0, 200.0, 400.0, 600.0, 800.0, 1000.0, 1200.0, 1400.0, 1600.0, 2000.0, 2400.0, 2800.0, 3200.0,
+    4000.0, 4800.0, 5600.0, 6800.0, 8000.0, 9600.0, 12000.0, 15600.0, 20000.0,
+];
+
+const ERB_PSD_SMOOTH: f32 = 0.75;
+const ERB_MS_BIAS: f32 = 2.0;
+const ERB_DD_ALPHA: f32 = 0.88;
+const ERB_EPS: f32 = 1e-18;
+
+/// Vocal formant weighting: unity inside 150 Hz–4.5 kHz, smooth roll-off below and above.
+fn vocal_formant_weight(hz: f32) -> f32 {
+    if hz < 150.0 {
+        0.35 + 0.65 * (hz / 150.0).clamp(0.0, 1.0)
+    } else if hz <= 4500.0 {
+        1.0
+    } else {
+        let t = ((hz - 4500.0) / (16000.0 - 4500.0)).clamp(0.0, 1.0);
+        1.0 - 0.70 * t
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ErbState {
+    psd: [f32; ERB_BANDS],
+    cur_min: [f32; ERB_BANDS],
+    ring: [[f32; ERB_BANDS]; MS_SUBWINDOWS],
+    ring_pos: usize,
+    frames_in_sub: usize,
+    prev_gamma: [f32; ERB_BANDS],
+    gains: [f32; ERB_BANDS],
+    speech_prob: f32,
+    started: bool,
+}
+
+impl ErbState {
+    fn new() -> Self {
+        ErbState {
+            psd: [0.0; ERB_BANDS],
+            cur_min: [f32::INFINITY; ERB_BANDS],
+            ring: [[f32::INFINITY; ERB_BANDS]; MS_SUBWINDOWS],
+            ring_pos: 0,
+            frames_in_sub: 0,
+            prev_gamma: [0.0; ERB_BANDS],
+            gains: [1.0; ERB_BANDS],
+            speech_prob: 0.0,
+            started: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.psd = [0.0; ERB_BANDS];
+        self.cur_min = [f32::INFINITY; ERB_BANDS];
+        self.ring = [[f32::INFINITY; ERB_BANDS]; MS_SUBWINDOWS];
+        self.ring_pos = 0;
+        self.frames_in_sub = 0;
+        self.prev_gamma = [0.0; ERB_BANDS];
+        self.gains = [1.0; ERB_BANDS];
+        self.speech_prob = 0.0;
+        self.started = false;
+    }
+}
+
+/// Pure zero-dependency 22-band Bark/ERB perceptual speech-probability & Wiener-mask suppressor
+/// (RNNoise-inspired critical-band energy tracking, vocal formant weighting 150 Hz–4.5 kHz,
+/// minimum-statistics per-band noise floor, and smooth temporal attack/release).
+struct PerceptualErbSuppressor {
+    n: usize,
+    hop: usize,
+    sub_frames: usize,
+    edge_bin: [usize; ERB_BANDS],
+    formant_weights: [f32; ERB_BANDS],
+    formant_w_sum: f32,
+    spec: Spectral,
+    stft: Vec<StftChannel>,
+    states: Vec<ErbState>,
+    gain_floor: f32,
+}
+
+impl PerceptualErbSuppressor {
+    fn new(sample_rate: f32, channels: usize) -> Self {
+        let n = fft_size(sample_rate);
+        let hop = n / 4;
+        let bins = n / 2 + 1;
+        let sub_frames = ((MS_WINDOW_S * sample_rate / hop as f32 / MS_SUBWINDOWS as f32).round() as usize).max(1);
+        let ch = channels.max(1);
+
+        let bin_hz = sample_rate / n as f32;
+        let max_bin = bins - 1;
+        let mut edge_bin = [0usize; ERB_BANDS];
+        let mut formant_weights = [1.0f32; ERB_BANDS];
+        let mut formant_w_sum = 0.0f32;
+        for b in 0..ERB_BANDS {
+            let mut k = (ERB_BAND_HZ[b] / bin_hz).round() as usize;
+            if k > max_bin {
+                k = max_bin;
+            }
+            if b > 0 && k < edge_bin[b - 1] {
+                k = edge_bin[b - 1];
+            }
+            edge_bin[b] = k;
+            let fw = vocal_formant_weight(ERB_BAND_HZ[b]);
+            formant_weights[b] = fw;
+            formant_w_sum += fw;
+        }
+
+        PerceptualErbSuppressor {
+            n,
+            hop,
+            sub_frames,
+            edge_bin,
+            formant_weights,
+            formant_w_sum: formant_w_sum.max(1e-6),
+            spec: Spectral::new(n, true),
+            stft: vec![StftChannel::new(n); ch],
+            states: vec![ErbState::new(); ch],
+            gain_floor: 1.0,
+        }
+    }
+
+    fn latency(&self) -> usize {
+        self.n
+    }
+
+    fn set_strength_pct(&mut self, pct: f32) {
+        let strength = (pct / 100.0).clamp(0.0, 1.0);
+        // 0% → 0 dB (exact unity), 65% → -18.2 dB, 100% → -28 dB floor.
+        self.gain_floor = db_to_gain(-strength * 28.0);
+    }
+
+    fn reset(&mut self) {
+        self.stft.iter_mut().for_each(StftChannel::reset);
+        self.states.iter_mut().for_each(ErbState::reset);
+    }
+
+    fn process(&mut self, channels: &mut [&mut [f32]]) {
+        let len = block_len(channels);
+        let (n, hop, sub_frames) = (self.n, self.hop, self.sub_frames);
+        let edge_bin = self.edge_bin;
+        let formant_weights = self.formant_weights;
+        let inv_w_sum = 1.0 / self.formant_w_sum;
+        let gain_floor = self.gain_floor;
+        let scale = 1.0 / (n as f32 * 2.0);
+        let states = &mut self.states;
+
+        stream(
+            &mut self.stft,
+            &mut self.spec,
+            channels,
+            len,
+            Plan { hop, scale, pairing: Pairing::SynthesisOnly },
+            &mut |ch, _, re, im| {
+                let st = &mut states[ch];
+                let bins = n / 2 + 1;
+
+                // 1. Aggregate power spectrum into 22 overlapping triangular Bark/ERB critical bands.
+                let mut band_e = [0.0f32; ERB_BANDS];
+                let mut accepted = true;
+                for k in 0..edge_bin[0] {
+                    let p = re[k] * re[k] + im[k] * im[k];
+                    if p.is_finite() {
+                        band_e[0] += p;
+                    } else {
+                        accepted = false;
+                    }
+                }
+                for b in 0..(ERB_BANDS - 1) {
+                    let start = edge_bin[b];
+                    let end = edge_bin[b + 1];
+                    if end > start {
+                        let inv_span = 1.0 / (end - start) as f32;
+                        for k in start..end {
+                            let p = re[k] * re[k] + im[k] * im[k];
+                            if p.is_finite() {
+                                let frac = (k - start) as f32 * inv_span;
+                                band_e[b] += (1.0 - frac) * p;
+                                band_e[b + 1] += frac * p;
+                            } else {
+                                accepted = false;
+                            }
+                        }
+                    }
+                }
+                for k in edge_bin[ERB_BANDS - 1]..bins {
+                    let p = re[k] * re[k] + im[k] * im[k];
+                    if p.is_finite() {
+                        band_e[ERB_BANDS - 1] += p;
+                    } else {
+                        accepted = false;
+                    }
+                }
+
+                // 2. Smooth band PSD and track minimum-statistics noise floor (skipping non-finite frames).
+                if accepted {
+                    for b in 0..ERB_BANDS {
+                        let e = band_e[b];
+                        let psd = if st.started {
+                            ERB_PSD_SMOOTH * st.psd[b] + (1.0 - ERB_PSD_SMOOTH) * e
+                        } else {
+                            e
+                        };
+                        if psd.is_finite() {
+                            let psd = flush32(psd);
+                            st.psd[b] = psd;
+                            if psd < st.cur_min[b] {
+                                st.cur_min[b] = psd;
+                            }
+                        } else {
+                            accepted = false;
+                        }
+                    }
+                }
+                st.started |= accepted;
+
+                st.frames_in_sub += 1;
+                let rotate = st.frames_in_sub == sub_frames;
+
+                // 3. Per-band SNR (Decision-Directed a priori) & vocal-formant-weighted global VAD.
+                let mut gamma = [0.0f32; ERB_BANDS];
+                let mut xi = [0.0f32; ERB_BANDS];
+                let mut formant_excess = 0.0f32;
+
+                for b in 0..ERB_BANDS {
+                    let mut m = st.cur_min[b];
+                    for u in 0..MS_SUBWINDOWS {
+                        m = m.min(st.ring[u][b]);
+                    }
+                    let noise = if m.is_finite() { m * ERB_MS_BIAS } else { 0.0 };
+                    let g_post = if st.psd[b] <= ERB_EPS {
+                        0.0
+                    } else if noise <= ERB_EPS {
+                        100.0
+                    } else {
+                        (st.psd[b] / noise).min(1000.0)
+                    };
+                    gamma[b] = g_post;
+
+                    let prev_g = st.gains[b];
+                    let dd_prev = prev_g * prev_g * st.prev_gamma[b];
+                    let dd_inst = (g_post - 1.0).max(0.0);
+                    let xi_b = (ERB_DD_ALPHA * dd_prev + (1.0 - ERB_DD_ALPHA) * dd_inst).clamp(0.0, 1000.0);
+                    xi[b] = xi_b;
+
+                    formant_excess += formant_weights[b] * (xi_b / (1.0 + xi_b));
+
+                    if rotate {
+                        st.ring[st.ring_pos][b] = st.cur_min[b];
+                        st.cur_min[b] = f32::INFINITY;
+                    }
+                }
+                if rotate {
+                    st.ring_pos = (st.ring_pos + 1) % MS_SUBWINDOWS;
+                    st.frames_in_sub = 0;
+                }
+
+                let vad_inst = ((formant_excess * inv_w_sum - 0.03) * 8.0).clamp(0.0, 1.0);
+                let vad_c = if vad_inst > st.speech_prob { 0.50 } else { 0.15 };
+                st.speech_prob = flush32(st.speech_prob + (vad_inst - st.speech_prob) * vad_c);
+
+                // 4. Per-band speech probability & perceptual Wiener mask with smooth attack/release.
+                for b in 0..ERB_BANDS {
+                    let snr_db = 10.0 * (xi[b] + 1e-6).log10();
+                    let thr_db = 3.0 - 2.0 * formant_weights[b];
+                    let p_local = 1.0 / (1.0 + (-0.45 * (snr_db - thr_db)).exp());
+                    let p_speech = 1.0 - (1.0 - p_local) * (1.0 - 0.45 * st.speech_prob * formant_weights[b]);
+                    let g_wiener = (xi[b] / (1.0 + xi[b])).sqrt();
+                    let raw_gain = (p_speech * g_wiener).clamp(0.0, 1.0);
+                    let target = gain_floor + (1.0 - gain_floor) * raw_gain;
+
+                    let g = &mut st.gains[b];
+                    let c = if target > *g { 0.65 } else { 0.22 };
+                    *g = flush32(*g + (target - *g) * c);
+                    st.prev_gamma[b] = flush32(gamma[b]);
+                }
+
+                // 5. Light 3-band spectral smoothing + triangular interpolation back to FFT bins.
+                let mut sg = [1.0f32; ERB_BANDS];
+                for b in 0..ERB_BANDS {
+                    let lo = st.gains[b.saturating_sub(1)];
+                    let mid = st.gains[b];
+                    let hi = st.gains[(b + 1).min(ERB_BANDS - 1)];
+                    sg[b] = 0.1 * lo + 0.8 * mid + 0.1 * hi;
+                }
+
+                for k in 0..edge_bin[0] {
+                    let g = sg[0];
+                    re[k] = flush32(re[k] * g);
+                    im[k] = flush32(im[k] * g);
+                }
+                for b in 0..(ERB_BANDS - 1) {
+                    let start = edge_bin[b];
+                    let end = edge_bin[b + 1];
+                    if end > start {
+                        let inv_span = 1.0 / (end - start) as f32;
+                        let g0 = sg[b];
+                        let g1 = sg[b + 1];
+                        for k in start..end {
+                            let frac = (k - start) as f32 * inv_span;
+                            let g = g0 + (g1 - g0) * frac;
+                            re[k] = flush32(re[k] * g);
+                            im[k] = flush32(im[k] * g);
+                        }
+                    }
+                }
+                for k in edge_bin[ERB_BANDS - 1]..bins {
+                    let g = sg[ERB_BANDS - 1];
+                    re[k] = flush32(re[k] * g);
+                    im[k] = flush32(im[k] * g);
+                }
+            },
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
 /// Unified one-click voice cleanup chain (Scarlet `/clean-up-audio` + Moan `VoiceCleanupChain`):
-/// rumble high-pass, optional 50/60 Hz mains hum removal, adaptive spectral noise reduction,
-/// voice clarity shaping (de-mud + presence), and latency-compensated dry/wet blending that keeps
-/// a portion of the original voice by default (`original_mix = 20%`) so speech stays natural.
+/// rumble high-pass, optional 50/60 Hz mains hum removal, selectable noise suppressor
+/// (22-band Perceptual ERB RNNoise-style engine or STFT Spectral Gate), voice clarity shaping
+/// (de-mud + presence), and latency-compensated dry/wet blending that keeps a portion of the
+/// original voice by default (`original_mix = 20%`) so speech stays natural.
 pub struct VoiceCleanup {
     pv: ParamValues,
     sr: f32,
+    erb_mode: bool,
     hp_coeffs: Coeffs,
     hp_state: Vec<Biquad>,
     mud_coeffs: Coeffs,
@@ -279,14 +602,17 @@ pub struct VoiceCleanup {
     pres_state: Vec<Biquad>,
     dehum: DeHum,
     dehum_on: bool,
+    erb: PerceptualErbSuppressor,
     denoise: DeNoise,
     dry_delay: Vec<Vec<f32>>,
+    dry_scratch: Vec<Vec<f32>>,
     dry_pos: usize,
     original_mix: Smoothed,
 }
 
 impl VoiceCleanup {
     pub const PARAMS: &'static [ParamSpec] = &[
+        ParamSpec::choice("mode", "Noise Engine", &["Perceptual ERB (RNNoise-style)", "Spectral Gate"], 0),
         ParamSpec::log("rumble_hz", "Rumble High-Pass", 20.0, 200.0, 80.0, Unit::Hertz),
         ParamSpec::choice("hum_freq", "Mains Hum", &["Off", "50 Hz", "60 Hz"], 2),
         ParamSpec::new("noise_reduction", "Noise Reduction", 0.0, 100.0, 65.0, Unit::Percent),
@@ -296,11 +622,14 @@ impl VoiceCleanup {
 
     pub fn new(sample_rate: f32, channels: usize) -> Self {
         let ch = channels.max(1);
+        let erb = PerceptualErbSuppressor::new(sample_rate, ch);
         let denoise = DeNoise::new(sample_rate, ch);
+        debug_assert_eq!(erb.latency(), denoise.latency());
         let lat = denoise.latency().max(1);
         let mut s = VoiceCleanup {
             pv: ParamValues::new(Self::PARAMS),
             sr: sample_rate,
+            erb_mode: true,
             hp_coeffs: Coeffs::IDENTITY,
             hp_state: vec![Biquad::new(); ch],
             mud_coeffs: Coeffs::IDENTITY,
@@ -309,8 +638,10 @@ impl VoiceCleanup {
             pres_state: vec![Biquad::new(); ch],
             dehum: DeHum::new(sample_rate, ch),
             dehum_on: true,
+            erb,
             denoise,
             dry_delay: vec![vec![0.0; lat]; ch],
+            dry_scratch: vec![Vec::new(); ch],
             dry_pos: 0,
             original_mix: Smoothed::with_ms(0.20, sample_rate, 20.0),
         };
@@ -320,6 +651,8 @@ impl VoiceCleanup {
 
     fn apply_params(&mut self, snap: bool) {
         let sr = self.sr as f64;
+        self.erb_mode = self.pv.idx("mode") == 0;
+
         let hp_hz = (self.pv.v("rumble_hz") as f64).clamp(20.0, (sr * 0.4).min(200.0));
         self.hp_coeffs = Coeffs::design(FilterType::HighPass, sr, hp_hz, std::f64::consts::FRAC_1_SQRT_2, 0.0);
 
@@ -330,9 +663,13 @@ impl VoiceCleanup {
             self.dehum.set_param("harmonics", 4.0);
             self.dehum.set_param("q", 30.0);
             self.dehum.set_param("amount", 100.0);
+            if snap {
+                self.dehum.reset();
+            }
         }
 
         let nr = self.pv.v("noise_reduction").clamp(0.0, 100.0);
+        self.erb.set_strength_pct(nr);
         self.denoise.set_param("reduction", nr * 0.24);
         self.denoise.set_param("threshold", 6.0);
         self.denoise.set_param("smoothing", 55.0);
@@ -358,6 +695,7 @@ impl AudioEffect for VoiceCleanup {
         self.mud_state.iter_mut().for_each(Biquad::reset);
         self.pres_state.iter_mut().for_each(Biquad::reset);
         self.dehum.reset();
+        self.erb.reset();
         self.denoise.reset();
         for buf in &mut self.dry_delay {
             buf.fill(0.0);
@@ -372,18 +710,22 @@ impl AudioEffect for VoiceCleanup {
             return;
         }
         let dlen = self.dry_delay[0].len();
+        for buf in self.dry_scratch.iter_mut().take(nch) {
+            if buf.len() < len {
+                buf.resize(len, 0.0);
+            }
+        }
         // Capture dry samples into latency-matched ring buffer and sanitize non-finite inputs.
-        let mut dry_out = vec![vec![0.0f32; len]; nch];
         let mut pos = self.dry_pos;
         for i in 0..len {
             for ch in 0..nch {
                 let raw = channels[ch][i];
-                let x = if raw.is_finite() { raw } else { 0.0 };
-                dry_out[ch][i] = self.dry_delay[ch][pos];
+                let x = flush32(raw);
+                self.dry_scratch[ch][i] = self.dry_delay[ch][pos];
                 self.dry_delay[ch][pos] = x;
                 // Stage 1: Rumble high-pass
                 let y = self.hp_state[ch].tick(&self.hp_coeffs, x as f64) as f32;
-                channels[ch][i] = if y.is_finite() { y } else { 0.0 };
+                channels[ch][i] = flush32(y);
             }
             pos = (pos + 1) % dlen;
         }
@@ -394,20 +736,23 @@ impl AudioEffect for VoiceCleanup {
             self.dehum.process(channels);
         }
 
-        // Stage 3: Adaptive spectral noise reduction (adds `denoise.latency()` samples)
-        self.denoise.process(channels);
+        // Stage 3: Noise suppression (both engines add the exact same STFT `latency()` samples)
+        if self.erb_mode {
+            self.erb.process(channels);
+        } else {
+            self.denoise.process(channels);
+        }
 
         // Stage 4: Voice clarity EQ + Stage 5: Latency-aligned dry/wet original mix
         for i in 0..len {
             let orig = self.original_mix.tick();
             let wet_mix = 1.0 - orig;
             for ch in 0..nch {
-                let x = channels[ch][i];
-                let x = if x.is_finite() { x as f64 } else { 0.0 };
+                let x = flush32(channels[ch][i]) as f64;
                 let y = self.mud_state[ch].tick(&self.mud_coeffs, x);
                 let y = self.pres_state[ch].tick(&self.pres_coeffs, y) as f32;
-                let wet = if y.is_finite() { y } else { 0.0 };
-                channels[ch][i] = wet * wet_mix + dry_out[ch][i] * orig;
+                let wet = flush32(y);
+                channels[ch][i] = flush32(wet * wet_mix + self.dry_scratch[ch][i] * orig);
             }
         }
     }
@@ -530,5 +875,82 @@ mod tests {
         for i in (lat + 64)..dry_in.len() {
             assert!((y[i] - dry_in[i - lat]).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn voice_cleanup_perceptual_erb_suppresses_noise_and_keeps_speech_tones() {
+        let mut vc = VoiceCleanup::new(SR, 1);
+        assert_eq!(vc.param("mode"), Some(0.0), "Perceptual ERB should be the default mode");
+        let lat_erb = vc.latency();
+        vc.set_param("mode", 1.0);
+        assert_eq!(vc.latency(), lat_erb, "latency must be constant across noise engines");
+        vc.set_param("mode", 0.0);
+        vc.set_param("hum_freq", 0.0); // Off so we isolate ERB noise suppression
+        vc.set_param("noise_reduction", 80.0);
+        vc.set_param("clarity", 0.0);
+        vc.set_param("original_mix", 0.0);
+        vc.reset();
+
+        let n = SR as usize * 8;
+        let mut rng = Rng::new(77);
+        let noise: Vec<f32> = (0..n).map(|_| rng.uniform() * 0.02).collect();
+        let f1 = sine(1000.0, 0.25, SR as f64, n, 0.0);
+        let f2 = sine(2500.0, 0.15, SR as f64, n, 0.7);
+        // Speech-band bursts: on for 0.5 s, off for 0.5 s.
+        let on = |i: usize| (i / (SR as usize / 2)) % 2 == 1;
+        let x: Vec<f32> = (0..n).map(|i| noise[i] + if on(i) { f1[i] + f2[i] } else { 0.0 }).collect();
+        let mut y = x.clone();
+        vc.process(&mut [&mut y]);
+
+        let half = SR as usize / 2;
+        let seg = |k: usize| {
+            let s = k * half + lat_erb + half / 4;
+            s..s + half / 2
+        };
+        let (off, onn) = (seg(14), seg(15));
+        let red = db(rms(&y[off.clone()]) / rms(&x[off.start - lat_erb..off.end - lat_erb]));
+        assert!(red < -12.0, "Perceptual ERB noise reduction only {red:.2} dB");
+        let kept_1k = db(tone_amplitude(&y[onn.clone()], 1000.0, SR as f64) / 0.25);
+        let kept_2k5 = db(tone_amplitude(&y[onn.clone()], 2500.0, SR as f64) / 0.15);
+        assert!(kept_1k.abs() < 1.5, "1 kHz speech tone changed by {kept_1k:.2} dB");
+        assert!(kept_2k5.abs() < 1.5, "2.5 kHz speech tone changed by {kept_2k5:.2} dB");
+    }
+
+    #[test]
+    fn voice_cleanup_perceptual_erb_original_mix_and_nan_recovery() {
+        // 100% original_mix in Perceptual ERB mode is an exact delayed identity.
+        let mut vc = VoiceCleanup::new(SR, 1);
+        vc.set_param("mode", 0.0);
+        vc.set_param("noise_reduction", 100.0);
+        vc.set_param("original_mix", 100.0);
+        vc.reset();
+        let lat = vc.latency();
+        let mut rng = Rng::new(13);
+        let x: Vec<f32> = (0..16000).map(|_| rng.uniform() * 0.4).collect();
+        let mut y = x.clone();
+        vc.process(&mut [&mut y]);
+        for i in lat..x.len() {
+            assert!((y[i] - x[i - lat]).abs() < 1e-6, "i {i}: {} vs {}", y[i], x[i - lat]);
+        }
+
+        // NaN/Inf inputs recover cleanly and still suppress steady noise afterward.
+        let mut vc_nan = VoiceCleanup::new(SR, 1);
+        vc_nan.set_param("mode", 0.0);
+        vc_nan.set_param("hum_freq", 0.0);
+        vc_nan.set_param("noise_reduction", 80.0);
+        vc_nan.set_param("clarity", 0.0);
+        vc_nan.set_param("original_mix", 0.0);
+        vc_nan.reset();
+        let n = SR as usize * 4;
+        let mut rng2 = Rng::new(31);
+        let mut sig: Vec<f32> = (0..n).map(|_| rng2.uniform() * 0.02).collect();
+        let clean = sig.clone();
+        sig[10] = f32::NAN;
+        sig[20] = f32::INFINITY;
+        vc_nan.process(&mut [&mut sig]);
+        let tail = n - SR as usize / 2..n;
+        assert!(sig[tail.clone()].iter().all(|v| v.is_finite() && !v.is_subnormal()));
+        let red = db(rms(&sig[tail.clone()]) / rms(&clean[tail]));
+        assert!(red < -12.0, "Perceptual ERB NaN recovery noise reduction only {red:.2} dB");
     }
 }

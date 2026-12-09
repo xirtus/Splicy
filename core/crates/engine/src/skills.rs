@@ -605,6 +605,16 @@ fn canonical_transition_id(kind: &str) -> &'static str {
         "iris" | "iris_round" => "iris_round",
         "clock" | "clock_wipe" | "radial" => "clock_wipe",
         "barn" | "barn_door" | "barn_doors" => "barn_doors",
+        "gl_burn" | "burn" => "gl_burn",
+        "gl_glitch_memories" | "glitch" | "glitch_memories" => "gl_glitch_memories",
+        "gl_pixelize" | "pixelize" => "gl_pixelize",
+        "gl_swirl" | "swirl" => "gl_swirl",
+        "gl_ripple" | "ripple" => "gl_ripple",
+        "gl_dreamy_zoom" | "dreamy_zoom" => "gl_dreamy_zoom",
+        "gl_kaleidoscope" => "gl_kaleidoscope",
+        "gl_directional_warp" | "directional_warp" => "gl_directional_warp",
+        "gl_crosshatch" | "crosshatch" => "gl_crosshatch",
+        "gl_polka_dots" | "polka_dots" => "gl_polka_dots",
         _ => "cross_dissolve",
     }
 }

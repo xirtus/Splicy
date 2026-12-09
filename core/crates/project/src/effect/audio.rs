@@ -335,6 +335,7 @@ pub(super) fn defs() -> Vec<EffectDef> {
             "Voice Cleanup (Scarlet / Moan)",
             A_NOISE,
             vec![
+                ch("mode", "Noise Engine", &["Perceptual ERB (RNNoise-style)", "Spectral Gate"], 0),
                 hz("rumble_hz", "Rumble High-Pass", 80.0, 20.0, 200.0),
                 ch("hum_freq", "Mains Hum", &["Off", "50 Hz", "60 Hz"], 2),
                 pct("noise_reduction", "Noise Reduction", 65.0, 0.0, 100.0),

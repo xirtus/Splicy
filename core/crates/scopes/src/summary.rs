@@ -4,7 +4,7 @@
 use filmcraft_color::rgb_to_ycbcr;
 use serde::Serialize;
 
-use crate::{Grid, Matrix, Signal, Vectorscope, Waveform, angle_deg};
+use crate::{Grid, Matrix, Signal, Vectorscope, Waveform, angle_deg, cie_point};
 
 /// Minimum, maximum and mean of a set of levels (percent).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -42,6 +42,11 @@ impl Acc {
 /// Rounded to 0.01 (as f64, so JSON shows `78.43`, not the f32's `78.43000030517578`).
 fn round2(v: impl Into<f64>) -> f64 {
     (v.into() * 100.0).round() / 100.0
+}
+
+/// Rounded to 0.0001 (for CIE 1931 xy chromaticity coordinates).
+fn round4(v: impl Into<f64>) -> f64 {
+    (v.into() * 10_000.0).round() / 10_000.0
 }
 
 /// Per-channel levels of the signal itself (R', G', B', Y'), exact (not from grid cells).
@@ -161,4 +166,57 @@ pub fn coarse(v: &Vectorscope, size: usize) -> Vec<[u32; 3]> {
         }
     }
     out.iter().enumerate().filter(|(_, c)| **c > 0).map(|(i, c)| [(i % size) as u32, (i / size) as u32, *c]).collect()
+}
+
+/// A dense spot on the CIE 1931 xy chromaticity diagram.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CiePeak {
+    pub col: usize,
+    pub row: usize,
+    pub x: f64,
+    pub y: f64,
+    pub share: f64,
+}
+
+/// Numeric summary of a CIE 1931 xy chromaticity grid.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CieSummary {
+    pub samples: u64,
+    pub mean: [f64; 2],
+    pub peaks: Vec<CiePeak>,
+}
+
+/// Summarise a CIE 1931 xy chromaticity count grid: sample count, mean `(x, y)`, and top `n` peaks.
+pub fn cie_summary(g: &Grid, n: usize, min_share: f32) -> CieSummary {
+    let samples = g.total();
+    if samples == 0 || g.cols < 2 || g.rows < 2 {
+        return CieSummary { samples: 0, mean: [0.0, 0.0], peaks: Vec::new() };
+    }
+    let size = g.cols;
+    let (mut sx, mut sy) = (0.0f64, 0.0f64);
+    let mut cells: Vec<(u32, usize)> = Vec::new();
+    for (i, &c) in g.data.iter().enumerate() {
+        if c > 0 {
+            let (col, row) = (i % size, i / size);
+            let [cx, cy] = cie_point(col, row, size);
+            sx += cx as f64 * c as f64;
+            sy += cy as f64 * c as f64;
+            cells.push((c, i));
+        }
+    }
+    let total = samples as f64;
+    cells.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    let peaks = cells
+        .into_iter()
+        .filter(|(c, _)| (*c as f32 / samples as f32) >= min_share)
+        .take(n)
+        .map(|(c, i)| {
+            let (col, row) = (i % size, i / size);
+            let [cx, cy] = cie_point(col, row, size);
+            CiePeak { col, row, x: round4(cx), y: round4(cy), share: round4(c as f64 / total) }
+        })
+        .collect();
+    CieSummary { samples, mean: [round4(sx / total), round4(sy / total)], peaks }
 }

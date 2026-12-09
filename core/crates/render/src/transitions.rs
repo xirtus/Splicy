@@ -29,6 +29,7 @@ use crate::image::Image;
 
 pub mod cards;
 mod dissolve;
+mod gl_pack;
 mod grunge;
 mod legacy;
 mod lights;
@@ -68,6 +69,7 @@ pub fn apply_scaled(e: &EffectInstance, a: &Image, b: &Image, p: f32, scale: f32
         .or_else(|| lights::apply(id, &t))
         .or_else(|| grunge::apply(id, &t))
         .or_else(|| special::apply(id, &t))
+        .or_else(|| gl_pack::apply(id, &t))
         .unwrap_or_else(|| paint(t.w, t.h, |x, y| mix(t.sa(x, y), t.sb(x, y), p)))
 }
 

@@ -141,6 +141,7 @@ pub(crate) fn video_transition_defs() -> Vec<EffectDef> {
         ),
         tr("spring_motion", "Spring Motion", ANIMATION, m, vec![direction(), range("bounce", "Bounce", 40.0, 0.0, 100.0, "%"), motion_blur()]),
         tr("travel_motion", "Travel Motion", ANIMATION, m, vec![direction(), range("zoom", "Zoom Out", 40.0, 0.0, 90.0, "%"), motion_blur()]),
+        tr("gl_dreamy_zoom", "GL Dreamy Zoom", ANIMATION, m, vec![range("rotation", "Rotation", 6.0, 0.0, 18.0, ""), range("scale", "Scale", 1.2, 0.5, 3.0, "")]),
         // ---- Dissolve ----
         tr("additive_dissolve", "Additive Dissolve", DISSOLVE, m, vec![]),
         tr("blur_dissolve", "Blur Dissolve", DISSOLVE, m, vec![num("blur", "Blur", 40.0, 400.0, "px")]),
@@ -156,6 +157,14 @@ pub(crate) fn video_transition_defs() -> Vec<EffectDef> {
         tr("dip_to_color", "Dip to Color", DISSOLVE, m, vec![colour("color", "Color", [0.85, 0.2, 0.2, 1.0]), num("hold", "Hold", 0.0, 90.0, "%")]),
         tr("dip_to_white", "Dip to White", DISSOLVE, m, vec![]),
         tr("film_dissolve", "Film Dissolve", DISSOLVE, m, vec![]),
+        tr("gl_burn", "GL Burn", DISSOLVE, m, vec![colour("color", "Burn Color", [0.9, 0.4, 0.2, 1.0])]),
+        tr(
+            "gl_crosshatch",
+            "GL Crosshatch",
+            DISSOLVE,
+            m,
+            vec![centre(), range("threshold", "Threshold", 3.0, 0.5, 10.0, ""), num("fade_edge", "Fade Edge", 10.0, 50.0, "%")],
+        ),
         tr(
             "luma_fade",
             "Luma Fade",
@@ -199,6 +208,17 @@ pub(crate) fn video_transition_defs() -> Vec<EffectDef> {
         ),
         tr("tv_power", "TV Power", GRUNGE, m, vec![colour("glow_color", "Glow Color", [0.85, 0.95, 1.0, 1.0]), num("line", "Line Thickness", 4.0, 50.0, "px")]),
         tr("vhs_damage", "VHS Damage", GRUNGE, m, vec![amount(60.0), seed()]),
+        tr("gl_glitch_memories", "GL Glitch Memories", GRUNGE, m, vec![amount(60.0)]),
+        tr(
+            "gl_kaleidoscope",
+            "GL Kaleidoscope",
+            GRUNGE,
+            m,
+            vec![range("speed", "Speed", 1.0, 0.1, 5.0, ""), range("angle", "Angle", 1.0, 0.1, 5.0, ""), range("power", "Power", 1.5, 0.5, 4.0, "")],
+        ),
+        tr("gl_pixelize", "GL Pixelize", GRUNGE, m, vec![range("squares", "Max Squares", 20.0, 4.0, 80.0, "")]),
+        tr("gl_ripple", "GL Ripple", GRUNGE, m, vec![range("amplitude", "Amplitude", 30.0, 1.0, 120.0, ""), range("speed", "Speed", 50.0, 5.0, 150.0, "")]),
+        tr("gl_swirl", "GL Swirl", GRUNGE, m, vec![range("turns", "Swirl Turns", 1.0, 0.1, 4.0, "")]),
         // ---- Immersive Video (flat equirectangular approximations; see the render crate) ----
         tr("vr_chroma_leaks", "VR Chroma Leaks", IMMERSIVE, m, vec![amount(70.0), seed()]),
         tr("vr_gradient_wipe", "VR Gradient Wipe", IMMERSIVE, m, vec![num("softness", "Softness", 20.0, 100.0, "%"), b("invert", "Invert Gradient", false)]),
@@ -358,6 +378,8 @@ pub(crate) fn video_transition_defs() -> Vec<EffectDef> {
             ),
         ),
         tr("stretch_wipe", "Stretch Wipe", WIPE, m, vec![direction(), num("stretch", "Stretch", 200.0, 2000.0, "px")]),
+        tr("gl_directional_warp", "GL Directional Warp", WIPE, m, vec![direction(), num("smoothness", "Smoothness", 50.0, 100.0, "%")]),
+        tr("gl_polka_dots", "GL Polka Dots", WIPE, m, vec![centre(), range("dots", "Dots", 20.0, 4.0, 60.0, "")]),
         // ---- Legacy ----
         tr("additive_dissolve_legacy", "Additive Dissolve (Legacy)", LEGACY_VIDEO_TRANSITIONS, A, vec![]),
         tr("barn_doors", "Barn Doors", LEGACY_VIDEO_TRANSITIONS, A, with(vec![ch("orientation", "Orientation", AXIS_OPTS, 1)], border())),
@@ -422,8 +444,8 @@ mod tests {
     fn premiere_26_transition_tree() {
         let tree = video_transition_tree();
         let counts: Vec<usize> = tree.iter().map(|(_, v)| v.len()).collect();
-        assert_eq!(counts, vec![8, 11, 10, 8, 16, 8, 4, 2, 8, 9, 21], "{tree:?}");
-        assert_eq!(counts[..10].iter().sum::<usize>(), 84);
+        assert_eq!(counts, vec![9, 13, 15, 8, 16, 8, 4, 2, 8, 11, 21], "{tree:?}");
+        assert_eq!(counts[..10].iter().sum::<usize>(), 94);
         // every transition is in a known folder, ids and names are unique per kind
         let mut names = std::collections::HashSet::new();
         for d in crate::effect::effect_defs().iter().filter(|d| d.kind == EffectKind::VideoTransition) {

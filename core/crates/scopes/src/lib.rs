@@ -15,6 +15,7 @@
 //! | Histogram | 256 bins per channel R, G, B, Y | — |
 //! | Vectorscope YUV | Cb horizontal, Cr up, ±[`VECTOR_EXTENT`] | `vector_size`² |
 //! | Vectorscope HLS | hue as the angle (red at the YUV red angle), HLS saturation as the radius (1 = 0.5) | `vector_size`² |
+//! | CIE Chromaticity | CIE 1931 xy chromaticity (`[0..0.8]` × `[0..0.9]`, y up) | `vector_size`² |
 //!
 //! Waveform rows cover `[lo, hi]` = `[0, 1]` with Clamp Signal on (values clamped first) and
 //! `[-0.1, 1.1]` without (values outside are dropped). With 256 rows over `[0, 1]`, an 8-bit code
@@ -53,10 +54,18 @@ pub enum ScopeKind {
     Parade,
     #[default]
     Waveform,
+    Cie,
 }
 
 impl ScopeKind {
-    pub const ALL: [ScopeKind; 5] = [ScopeKind::VectorscopeYuv, ScopeKind::VectorscopeHls, ScopeKind::Histogram, ScopeKind::Parade, ScopeKind::Waveform];
+    pub const ALL: [ScopeKind; 6] = [
+        ScopeKind::VectorscopeYuv,
+        ScopeKind::VectorscopeHls,
+        ScopeKind::Histogram,
+        ScopeKind::Parade,
+        ScopeKind::Waveform,
+        ScopeKind::Cie,
+    ];
     /// Stable id (`"vectorscopeYuv"`…), as in JSON.
     pub fn name(self) -> &'static str {
         match self {
@@ -65,6 +74,7 @@ impl ScopeKind {
             ScopeKind::Histogram => "histogram",
             ScopeKind::Parade => "parade",
             ScopeKind::Waveform => "waveform",
+            ScopeKind::Cie => "cie",
         }
     }
     pub fn label(self) -> &'static str {
@@ -74,6 +84,7 @@ impl ScopeKind {
             ScopeKind::Histogram => "Histogram",
             ScopeKind::Parade => "Parade",
             ScopeKind::Waveform => "Waveform",
+            ScopeKind::Cie => "CIE Chromaticity",
         }
     }
     /// By id or label, ignoring case, spaces and dashes (`"vectorscope"` = the YUV one).
@@ -84,6 +95,9 @@ impl ScopeKind {
         }
         if n == "hls" {
             return Some(ScopeKind::VectorscopeHls);
+        }
+        if n == "cie1931" || n == "chromaticity" {
+            return Some(ScopeKind::Cie);
         }
         Self::ALL.into_iter().find(|k| norm(k.name()) == n || norm(k.label()) == n)
     }
@@ -702,6 +716,132 @@ pub fn hls_targets(m: Matrix) -> [(&'static str, f32, f32); 6] {
     [at("R", 0.0), at("Yl", 60.0), at("G", 120.0), at("Cy", 180.0), at("B", 240.0), at("Mg", 300.0)]
 }
 
+// ------------------------------------------------------------------------------------ CIE 1931 xy
+
+/// Horizontal extent of the CIE 1931 xy diagram (`x` in `[0, CIE_MAX_X]`).
+pub const CIE_MAX_X: f32 = 0.8;
+/// Vertical extent of the CIE 1931 xy diagram (`y` in `[0, CIE_MAX_Y]`, y up).
+pub const CIE_MAX_Y: f32 = 0.9;
+/// CIE D65 standard illuminant white point `(x, y)`.
+pub const CIE_D65: [f32; 2] = [0.3127, 0.3290];
+/// Rec. 709 / sRGB primaries `(x, y)` for R, G, B.
+pub const CIE_REC709_PRIMARIES: [[f32; 2]; 3] = [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]];
+/// Rec. 2020 primaries `(x, y)` for R, G, B.
+pub const CIE_REC2020_PRIMARIES: [[f32; 2]; 3] = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]];
+
+/// CIE 1931 2° standard observer spectral locus `(x, y)` from 380 nm to 700 nm.
+pub const CIE_SPECTRAL_LOCUS: &[[f32; 2]] = &[
+    [0.1741, 0.0050],
+    [0.1738, 0.0049],
+    [0.1733, 0.0048],
+    [0.1726, 0.0048],
+    [0.1714, 0.0051],
+    [0.1689, 0.0069],
+    [0.1644, 0.0109],
+    [0.1566, 0.0177],
+    [0.1440, 0.0297],
+    [0.1241, 0.0578],
+    [0.0913, 0.1327],
+    [0.0454, 0.2950],
+    [0.0082, 0.5384],
+    [0.0039, 0.6548],
+    [0.0139, 0.7502],
+    [0.0389, 0.8120],
+    [0.0743, 0.8338],
+    [0.1142, 0.8262],
+    [0.1547, 0.8059],
+    [0.2296, 0.7543],
+    [0.3016, 0.6923],
+    [0.3731, 0.6245],
+    [0.4441, 0.5547],
+    [0.5125, 0.4866],
+    [0.5752, 0.4242],
+    [0.6270, 0.3725],
+    [0.6658, 0.3340],
+    [0.6915, 0.3083],
+    [0.7079, 0.2920],
+    [0.7190, 0.2809],
+    [0.7260, 0.2740],
+    [0.7300, 0.2700],
+    [0.7320, 0.2680],
+    [0.7334, 0.2666],
+    [0.7344, 0.2656],
+    [0.7347, 0.2653],
+];
+
+/// Cell `(col, row)` of a CIE 1931 `(x, y)` coordinate on a `size`² grid spanning
+/// `[0..CIE_MAX_X]` × `[0..CIE_MAX_Y]` with `row 0` at `y = 0` (y up).
+#[inline]
+pub fn cie_cell_of(x: f32, y: f32, size: usize) -> Option<(usize, usize)> {
+    if size < 2 || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let tx = x / CIE_MAX_X;
+    let ty = y / CIE_MAX_Y;
+    if !(0.0..=1.0).contains(&tx) || !(0.0..=1.0).contains(&ty) {
+        return None;
+    }
+    let n = (size - 1) as f32;
+    let col = ((tx * n).round() as usize).min(size - 1);
+    let row = ((ty * n).round() as usize).min(size - 1);
+    Some((col, row))
+}
+
+/// CIE 1931 `(x, y)` chromaticity at the centre of cell `(col, row)` on a `size`² grid (y up).
+#[inline]
+pub fn cie_point(col: usize, row: usize, size: usize) -> [f32; 2] {
+    let n = (size.max(2) - 1) as f32;
+    [col as f32 / n * CIE_MAX_X, row as f32 / n * CIE_MAX_Y]
+}
+
+/// Convert display-encoded Rec. 709 / sRGB `rgb` to CIE 1931 `(x, y)` chromaticity.
+/// Returns `None` for black / near-black (`X + Y + Z <= 1e-6`) or non-finite inputs.
+#[inline]
+pub fn rgb_to_cie_xy([r, g, b]: [f32; 3]) -> Option<[f32; 2]> {
+    if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let lr = filmcraft_color::srgb_to_linear(r.max(0.0));
+    let lg = filmcraft_color::srgb_to_linear(g.max(0.0));
+    let lb = filmcraft_color::srgb_to_linear(b.max(0.0));
+    // Rec. 709 / sRGB linear → CIE 1931 XYZ (D65)
+    let x = 0.412_390_8 * lr + 0.357_584_33 * lg + 0.180_480_79 * lb;
+    let y = 0.212_639 * lr + 0.715_168_66 * lg + 0.072_192_32 * lb;
+    let z = 0.019_330_82 * lr + 0.119_194_78 * lg + 0.950_532_14 * lb;
+    let sum = x + y + z;
+    if sum <= 1e-6 {
+        return None;
+    }
+    Some([x / sum, y / sum])
+}
+
+/// The CIE 1931 xy chromaticity diagram count grid: `cols = rows = size`, `x` in `[0..0.8]`,
+/// `y` in `[0..0.9]` (row 0 = `y = 0`, y up).
+pub fn cie_chromaticity(signal: &Signal, size: usize) -> Grid {
+    let size = size.max(2);
+    let mut grid = Grid::new("CIE", size, size);
+    let to_xyz = filmcraft_color::spaces::to_f32(&filmcraft_color::spaces::Gamut::Bt709.to_xyz());
+    for &[r, g, b] in &signal.rgb {
+        if !r.is_finite() || !g.is_finite() || !b.is_finite() {
+            continue;
+        }
+        let lin = [
+            filmcraft_color::srgb_to_linear(r.max(0.0)),
+            filmcraft_color::srgb_to_linear(g.max(0.0)),
+            filmcraft_color::srgb_to_linear(b.max(0.0)),
+        ];
+        let [x, y, z] = filmcraft_color::spaces::apply3(&to_xyz, lin);
+        let sum = x + y + z;
+        if sum <= 1e-6 {
+            continue;
+        }
+        if let Some((col, row)) = cie_cell_of(x / sum, y / sum, size) {
+            grid.data[row * size + col] += 1;
+        }
+    }
+    grid
+}
+
 // ------------------------------------------------------------------------------------ all scopes
 
 /// Every scope the panel can show, computed for a set of settings.
@@ -711,6 +851,7 @@ pub enum Computed {
     Parade(Waveform),
     Histogram(Histogram),
     Vectorscope(Vectorscope),
+    Cie(Grid),
 }
 
 /// Compute one scope.
@@ -721,5 +862,6 @@ pub fn compute(kind: ScopeKind, s: &Signal, p: &Params, waveform_type: WaveformT
         ScopeKind::Histogram => Computed::Histogram(histogram(s, p)),
         ScopeKind::VectorscopeYuv => Computed::Vectorscope(vectorscope_yuv(s, p)),
         ScopeKind::VectorscopeHls => Computed::Vectorscope(vectorscope_hls(s, p)),
+        ScopeKind::Cie => Computed::Cie(cie_chromaticity(s, p.vector_size)),
     }
 }
