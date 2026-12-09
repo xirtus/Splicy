@@ -12,12 +12,14 @@ use std::sync::OnceLock;
 
 pub mod grade;
 pub mod log;
+pub mod look;
 pub mod lut;
 pub mod spaces;
 pub mod transform;
 
 pub use grade::GradeSpace;
 pub use log::LogCurve;
+pub use look::{LookGrade, white_balance_from_rgb};
 pub use lut::{Lut, Lut1d, Lut3d, LutFormat};
 pub use spaces::{ColorPipeline, ColorSpace, Curve, Gamut, WorkingSpace};
 pub use transform::{DecodeTable, GpuCurve, GpuInputParams, InputTransform, OutputTransform, REFERENCE_WHITE_NITS, ToneMap};

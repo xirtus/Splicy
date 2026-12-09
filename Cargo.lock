@@ -3079,8 +3079,12 @@ dependencies = [
 name = "sex-app"
 version = "0.1.0"
 dependencies = [
+ "sex-config",
  "sex-fetch",
+ "sex-font",
  "sex-pdx",
+ "sex-spell",
+ "sex-textedit",
  "sex-theme",
  "talc",
  "zeroize",
@@ -3095,7 +3099,11 @@ name = "sex-egui"
 version = "0.1.0"
 dependencies = [
  "egui",
+ "sex-config",
+ "sex-font",
+ "sex-spell",
  "sex-std",
+ "sex-theme",
 ]
 
 [[package]]
@@ -3133,12 +3141,23 @@ name = "sex-shape"
 version = "0.1.0"
 
 [[package]]
+name = "sex-spell"
+version = "0.1.0"
+
+[[package]]
 name = "sex-std"
 version = "0.1.0"
 dependencies = [
  "sex-app",
  "sex-pdx",
  "sex-vt",
+]
+
+[[package]]
+name = "sex-textedit"
+version = "0.1.0"
+dependencies = [
+ "sex-spell",
 ]
 
 [[package]]

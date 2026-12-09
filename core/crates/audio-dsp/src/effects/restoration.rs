@@ -262,6 +262,157 @@ impl AudioEffect for DeNoise {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+
+/// Unified one-click voice cleanup chain (Scarlet `/clean-up-audio` + Moan `VoiceCleanupChain`):
+/// rumble high-pass, optional 50/60 Hz mains hum removal, adaptive spectral noise reduction,
+/// voice clarity shaping (de-mud + presence), and latency-compensated dry/wet blending that keeps
+/// a portion of the original voice by default (`original_mix = 20%`) so speech stays natural.
+pub struct VoiceCleanup {
+    pv: ParamValues,
+    sr: f32,
+    hp_coeffs: Coeffs,
+    hp_state: Vec<Biquad>,
+    mud_coeffs: Coeffs,
+    mud_state: Vec<Biquad>,
+    pres_coeffs: Coeffs,
+    pres_state: Vec<Biquad>,
+    dehum: DeHum,
+    dehum_on: bool,
+    denoise: DeNoise,
+    dry_delay: Vec<Vec<f32>>,
+    dry_pos: usize,
+    original_mix: Smoothed,
+}
+
+impl VoiceCleanup {
+    pub const PARAMS: &'static [ParamSpec] = &[
+        ParamSpec::log("rumble_hz", "Rumble High-Pass", 20.0, 200.0, 80.0, Unit::Hertz),
+        ParamSpec::choice("hum_freq", "Mains Hum", &["Off", "50 Hz", "60 Hz"], 2),
+        ParamSpec::new("noise_reduction", "Noise Reduction", 0.0, 100.0, 65.0, Unit::Percent),
+        ParamSpec::new("clarity", "Voice Clarity", 0.0, 100.0, 35.0, Unit::Percent),
+        ParamSpec::new("original_mix", "Original Mix", 0.0, 100.0, 20.0, Unit::Percent),
+    ];
+
+    pub fn new(sample_rate: f32, channels: usize) -> Self {
+        let ch = channels.max(1);
+        let denoise = DeNoise::new(sample_rate, ch);
+        let lat = denoise.latency().max(1);
+        let mut s = VoiceCleanup {
+            pv: ParamValues::new(Self::PARAMS),
+            sr: sample_rate,
+            hp_coeffs: Coeffs::IDENTITY,
+            hp_state: vec![Biquad::new(); ch],
+            mud_coeffs: Coeffs::IDENTITY,
+            mud_state: vec![Biquad::new(); ch],
+            pres_coeffs: Coeffs::IDENTITY,
+            pres_state: vec![Biquad::new(); ch],
+            dehum: DeHum::new(sample_rate, ch),
+            dehum_on: true,
+            denoise,
+            dry_delay: vec![vec![0.0; lat]; ch],
+            dry_pos: 0,
+            original_mix: Smoothed::with_ms(0.20, sample_rate, 20.0),
+        };
+        s.apply_params(true);
+        s
+    }
+
+    fn apply_params(&mut self, snap: bool) {
+        let sr = self.sr as f64;
+        let hp_hz = (self.pv.v("rumble_hz") as f64).clamp(20.0, (sr * 0.4).min(200.0));
+        self.hp_coeffs = Coeffs::design(FilterType::HighPass, sr, hp_hz, std::f64::consts::FRAC_1_SQRT_2, 0.0);
+
+        let hum_idx = self.pv.idx("hum_freq");
+        self.dehum_on = hum_idx > 0;
+        if self.dehum_on {
+            self.dehum.set_param("frequency", if hum_idx == 2 { 1.0 } else { 0.0 });
+            self.dehum.set_param("harmonics", 4.0);
+            self.dehum.set_param("q", 30.0);
+            self.dehum.set_param("amount", 100.0);
+        }
+
+        let nr = self.pv.v("noise_reduction").clamp(0.0, 100.0);
+        self.denoise.set_param("reduction", nr * 0.24);
+        self.denoise.set_param("threshold", 6.0);
+        self.denoise.set_param("smoothing", 55.0);
+
+        let clarity = (self.pv.v("clarity").clamp(0.0, 100.0) / 100.0) as f64;
+        self.mud_coeffs = Coeffs::design(FilterType::Peaking, sr, 280.0, 1.2, -3.5 * clarity);
+        self.pres_coeffs = Coeffs::design(FilterType::Peaking, sr, 3200.0, 1.0, 3.0 * clarity);
+
+        self.original_mix.set(self.pv.v("original_mix").clamp(0.0, 100.0) / 100.0);
+        if snap {
+            self.original_mix.snap();
+        }
+    }
+}
+
+impl AudioEffect for VoiceCleanup {
+    param_plumbing!("voice_cleanup");
+    fn latency(&self) -> usize {
+        self.denoise.latency()
+    }
+    fn reset(&mut self) {
+        self.hp_state.iter_mut().for_each(Biquad::reset);
+        self.mud_state.iter_mut().for_each(Biquad::reset);
+        self.pres_state.iter_mut().for_each(Biquad::reset);
+        self.dehum.reset();
+        self.denoise.reset();
+        for buf in &mut self.dry_delay {
+            buf.fill(0.0);
+        }
+        self.dry_pos = 0;
+        self.original_mix.snap();
+    }
+    fn process(&mut self, channels: &mut [&mut [f32]]) {
+        let len = block_len(channels);
+        let nch = channels.len().min(self.hp_state.len());
+        if len == 0 || nch == 0 {
+            return;
+        }
+        let dlen = self.dry_delay[0].len();
+        // Capture dry samples into latency-matched ring buffer and sanitize non-finite inputs.
+        let mut dry_out = vec![vec![0.0f32; len]; nch];
+        let mut pos = self.dry_pos;
+        for i in 0..len {
+            for ch in 0..nch {
+                let raw = channels[ch][i];
+                let x = if raw.is_finite() { raw } else { 0.0 };
+                dry_out[ch][i] = self.dry_delay[ch][pos];
+                self.dry_delay[ch][pos] = x;
+                // Stage 1: Rumble high-pass
+                let y = self.hp_state[ch].tick(&self.hp_coeffs, x as f64) as f32;
+                channels[ch][i] = if y.is_finite() { y } else { 0.0 };
+            }
+            pos = (pos + 1) % dlen;
+        }
+        self.dry_pos = pos;
+
+        // Stage 2: Optional 50/60 Hz mains hum notch cascade
+        if self.dehum_on {
+            self.dehum.process(channels);
+        }
+
+        // Stage 3: Adaptive spectral noise reduction (adds `denoise.latency()` samples)
+        self.denoise.process(channels);
+
+        // Stage 4: Voice clarity EQ + Stage 5: Latency-aligned dry/wet original mix
+        for i in 0..len {
+            let orig = self.original_mix.tick();
+            let wet_mix = 1.0 - orig;
+            for ch in 0..nch {
+                let x = channels[ch][i];
+                let x = if x.is_finite() { x as f64 } else { 0.0 };
+                let y = self.mud_state[ch].tick(&self.mud_coeffs, x);
+                let y = self.pres_state[ch].tick(&self.pres_coeffs, y) as f32;
+                let wet = if y.is_finite() { y } else { 0.0 };
+                channels[ch][i] = wet * wet_mix + dry_out[ch][i] * orig;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +500,35 @@ mod tests {
         assert!(y[tail.clone()].iter().all(|v| v.is_finite()));
         let red = db(rms(&y[tail.clone()]) / rms(&x[tail]));
         assert!(red < -10.0, "noise reduction only {red} dB");
+    }
+
+    #[test]
+    fn voice_cleanup_keeps_original_mix_and_reduces_hum_and_rumble() {
+        let mut vc = VoiceCleanup::new(SR, 1);
+        assert!((vc.param("original_mix").unwrap() - 20.0).abs() < 1e-4);
+        let n = SR as usize * 2;
+        let rumble = sine(35.0, 0.25, SR as f64, n, 0.0);
+        let hum = sine(60.0, 0.25, SR as f64, n, 0.2);
+        let voice = sine(1000.0, 0.25, SR as f64, n, 0.5);
+        let mut x: Vec<f32> = (0..n).map(|i| rumble[i] + hum[i] + voice[i]).collect();
+        vc.set_param("original_mix", 0.0);
+        vc.reset();
+        vc.process(&mut [&mut x]);
+        let tail = &x[n / 2..];
+        assert!(db(tone_amplitude(tail, 35.0, SR as f64) / 0.25) < -10.0);
+        assert!(db(tone_amplitude(tail, 60.0, SR as f64) / 0.25) < -20.0);
+        assert!(tone_amplitude(tail, 1000.0, SR as f64) > 0.15);
+
+        // With 100% original_mix, signal matches delayed input.
+        let lat = vc.latency();
+        let mut vc_dry = VoiceCleanup::new(SR, 1);
+        vc_dry.set_param("original_mix", 100.0);
+        vc_dry.reset();
+        let dry_in = sine(440.0, 0.3, SR as f64, 16000, 0.0);
+        let mut y = dry_in.clone();
+        vc_dry.process(&mut [&mut y]);
+        for i in (lat + 64)..dry_in.len() {
+            assert!((y[i] - dry_in[i - lat]).abs() < 1e-4);
+        }
     }
 }

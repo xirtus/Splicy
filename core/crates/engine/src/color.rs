@@ -81,6 +81,14 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             has_seq,
             set_section,
         ),
+        spec(
+            "lumetri.whiteBalanceSample",
+            "Eyedropper White Balance",
+            &["Color"],
+            r#"{"clip":id?,"rgb":[r,g,b]}"#,
+            has_seq,
+            white_balance_sample,
+        ),
     ]
 }
 
@@ -253,6 +261,26 @@ fn set_lut(s: &mut Session, p: &Value, param: &str) -> Result<Value> {
     let (clip, idx) = lumetri_clip(s, p, cmd)?;
     set_lumetri_param(s, clip, idx, param, ParamValue::Text(r.clone()), if param == "input_lut" { "Input LUT" } else { "Creative Look" })?;
     Ok(json!({"clip": clip.0, "lut": r, "name": filmcraft_render::luts::label(Some(&s.project), &r)}))
+}
+
+fn white_balance_sample(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "lumetri.whiteBalanceSample";
+    let arr = p.get("rgb").and_then(Value::as_array).filter(|a| a.len() == 3).ok_or_else(|| bad(CMD, "need `rgb`: [r, g, b] in 0..1"))?;
+    let r = arr[0].as_f64().ok_or_else(|| bad(CMD, "rgb[0] must be a number"))? as f32;
+    let g = arr[1].as_f64().ok_or_else(|| bad(CMD, "rgb[1] must be a number"))? as f32;
+    let b = arr[2].as_f64().ok_or_else(|| bad(CMD, "rgb[2] must be a number"))? as f32;
+    let (temp, tint) = filmcraft_color::white_balance_from_rgb([r, g, b]);
+    let (clip, idx) = lumetri_clip(s, p, CMD)?;
+    s.edit_sequence("Eyedropper White Balance", |q, _, _| {
+        let (_, it) = q.find_item_mut(clip).ok_or(filmcraft_edit::EditError::NoItem(clip))?;
+        let e = it.effects.get_mut(idx).ok_or_else(|| bad(CMD, "no Color Grading"))?;
+        e.params.entry("temperature".into()).or_insert_with(|| filmcraft_project::Param::new(ParamValue::Float(0.0))).value =
+            ParamValue::Float(temp as f64);
+        e.params.entry("tint".into()).or_insert_with(|| filmcraft_project::Param::new(ParamValue::Float(0.0))).value =
+            ParamValue::Float(tint as f64);
+        Ok(())
+    })?;
+    Ok(json!({"clip": clip.0, "temperature": temp, "tint": tint}))
 }
 
 fn set_section(s: &mut Session, p: &Value) -> Result<Value> {

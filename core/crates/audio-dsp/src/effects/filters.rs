@@ -65,6 +65,27 @@ const GEQ10_PARAMS: &[ParamSpec] = &[
     ParamSpec::new("b10", "16 kHz", -24.0, 24.0, 0.0, Unit::Decibels),
     ParamSpec::new("gain", "Master Gain", -24.0, 24.0, 0.0, Unit::Decibels),
 ];
+/// Centre frequencies of the 15-band (2/3-octave ISO) graphic equaliser.
+pub const GEQ15_FREQS: [f32; 15] =
+    [25.0, 40.0, 63.0, 100.0, 160.0, 250.0, 400.0, 630.0, 1000.0, 1600.0, 2500.0, 4000.0, 6300.0, 10000.0, 16000.0];
+const GEQ15_PARAMS: &[ParamSpec] = &[
+    ParamSpec::new("b1", "25 Hz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b2", "40 Hz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b3", "63 Hz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b4", "100 Hz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b5", "160 Hz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b6", "250 Hz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b7", "400 Hz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b8", "630 Hz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b9", "1 kHz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b10", "1.6 kHz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b11", "2.5 kHz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b12", "4 kHz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b13", "6.3 kHz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b14", "10 kHz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("b15", "16 kHz", -24.0, 24.0, 0.0, Unit::Decibels),
+    ParamSpec::new("gain", "Master Gain", -24.0, 24.0, 0.0, Unit::Decibels),
+];
 /// Centre frequencies of the 20-band graphic equaliser.
 pub const GEQ20_FREQS: [f32; 20] =
     [31.5, 44.0, 63.0, 88.0, 125.0, 177.0, 250.0, 355.0, 500.0, 710.0, 1000.0, 1400.0, 2000.0, 2800.0, 4000.0, 5600.0, 8000.0, 11200.0, 16000.0, 22400.0];
@@ -130,7 +151,7 @@ const GEQ30_PARAMS: &[ParamSpec] = &[
     ParamSpec::new("gain", "Master Gain", -24.0, 24.0, 0.0, Unit::Decibels),
 ];
 
-/// Constant-Q graphic equaliser with 10 (octave), 20 (half-octave) or 30 (third-octave) bands.
+/// Constant-Q graphic equaliser with 10 (octave), 15 (2/3-octave), 20 (half-octave) or 30 (third-octave) bands.
 pub struct GraphicEq<const N: usize> {
     pv: ParamValues,
     bank: BandBank,
@@ -140,11 +161,13 @@ pub struct GraphicEq<const N: usize> {
 impl<const N: usize> GraphicEq<N> {
     pub const PARAMS: &'static [ParamSpec] = match N {
         10 => GEQ10_PARAMS,
+        15 => GEQ15_PARAMS,
         20 => GEQ20_PARAMS,
         _ => GEQ30_PARAMS,
     };
     const ID: &'static str = match N {
         10 => "graphic_eq_10",
+        15 => "graphic_eq_15",
         20 => "graphic_eq_20",
         _ => "graphic_eq_30",
     };
@@ -153,15 +176,17 @@ impl<const N: usize> GraphicEq<N> {
     pub fn freqs() -> &'static [f32] {
         match N {
             10 => &GEQ10_FREQS,
+            15 => &GEQ15_FREQS,
             20 => &GEQ20_FREQS,
             _ => &GEQ30_FREQS,
         }
     }
 
-    /// Band Q (octave, half-octave or third-octave bandwidth).
+    /// Band Q (octave, 2/3-octave, half-octave or third-octave bandwidth).
     pub fn q() -> f32 {
         q_for_octaves(match N {
             10 => 1.0,
+            15 => 2.0 / 3.0,
             20 => 0.5,
             _ => 1.0 / 3.0,
         }) as f32

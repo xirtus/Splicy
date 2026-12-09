@@ -19,7 +19,7 @@ pub(crate) mod util;
 pub(crate) use channel::{Amplify, Balance, ChannelVolume, Invert, Route, Routing};
 pub(crate) use declick::ClickRemover;
 pub(crate) use dynamics::Gate;
-pub use dynamics::{Compressor, Limiter};
+pub use dynamics::{Compressor, Limiter, Normalizer};
 pub(crate) use eq::{ParametricEq, SimpleEq};
 pub use essential::DeEsser;
 pub(crate) use essential::{DeReverb, SpeechEnhance, StereoWidth};
@@ -27,7 +27,7 @@ pub(crate) use filters::{FftFilter, FullParametricEq, GraphicEq, NotchFilter, Sc
 pub(crate) use modulation::{AnalogDelay, ChorusFlanger, Flanger, MultitapDelay, Phaser};
 pub(crate) use multiband::{DynamicsRack, MultibandCompressor, TubeCompressor};
 pub use pitch::PitchShifter;
-pub(crate) use restoration::{DeHum, DeNoise};
+pub(crate) use restoration::{DeHum, DeNoise, VoiceCleanup};
 pub(crate) use reverbs::{ConvolutionReverb, SurroundReverb};
 pub use special::LoudnessMeterFx;
 pub(crate) use special::{AmbisonicsPanner, Binauralizer, ChannelMixer, Distortion, GuitarSuite, Mastering, Mute, StereoExpander, VocalEnhancer};
@@ -112,6 +112,8 @@ static REGISTRY: &[EffectInfo] = &[
     },
     entry!("dehum", "DeHum", Restoration, DeHum),
     entry!("denoise", "DeNoise", Restoration, DeNoise),
+    entry!("voice_cleanup", "Voice Cleanup", Restoration, VoiceCleanup),
+    entry!("normalizer", "Loudness Normalizer", Dynamics, Normalizer),
     entry!("pitch_shifter", "Pitch Shifter", Pitch, PitchShifter),
     entry!("deesser", "DeEsser", Restoration, DeEsser),
     entry!("dereverb", "DeReverb", Restoration, DeReverb),
@@ -119,6 +121,7 @@ static REGISTRY: &[EffectInfo] = &[
     entry!("stereo_width", "Stereo Width", Channel, StereoWidth),
     // Premiere audio-effect set (M7.7)
     entry!("graphic_eq_10", "Graphic Equalizer (10 Bands)", Filter, GraphicEq<10>),
+    entry!("graphic_eq_15", "Graphic Equalizer (15 Bands)", Filter, GraphicEq<15>),
     entry!("graphic_eq_20", "Graphic Equalizer (20 Bands)", Filter, GraphicEq<20>),
     entry!("graphic_eq_30", "Graphic Equalizer (30 Bands)", Filter, GraphicEq<30>),
     entry!("parametric_eq_full", "Parametric Equalizer (full)", Filter, FullParametricEq),

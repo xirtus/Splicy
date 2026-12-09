@@ -35,8 +35,10 @@ fn group(g: &'static str, ps: Vec<ParamDef>) -> Vec<ParamDef> {
     ps.into_iter().map(|p| grp(p, g)).collect()
 }
 
-/// Band labels of the 10/20/30-band graphic equalisers (parameters `b1`…`bN`, plus `gain`).
+/// Band labels of the 10/15/20/30-band graphic equalisers (parameters `b1`…`bN`, plus `gain`).
 pub const GEQ10_LABELS: [&str; 10] = ["31.5 Hz", "63 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"];
+pub const GEQ15_LABELS: [&str; 15] =
+    ["25 Hz", "40 Hz", "63 Hz", "100 Hz", "160 Hz", "250 Hz", "400 Hz", "630 Hz", "1 kHz", "1.6 kHz", "2.5 kHz", "4 kHz", "6.3 kHz", "10 kHz", "16 kHz"];
 pub const GEQ20_LABELS: [&str; 20] = [
     "31.5 Hz", "44 Hz", "63 Hz", "88 Hz", "125 Hz", "177 Hz", "250 Hz", "355 Hz", "500 Hz", "710 Hz", "1 kHz", "1.4 kHz", "2 kHz", "2.8 kHz", "4 kHz",
     "5.6 kHz", "8 kHz", "11.2 kHz", "16 kHz", "22.4 kHz",
@@ -325,8 +327,34 @@ pub(super) fn defs() -> Vec<EffectDef> {
         audio("bass", "Bass", A_FILTER, vec![db("boost", "Boost", 0.0, -24.0, 24.0)]),
         audio("fft_filter", "FFT Filter", A_FILTER, fft_filter()),
         audio("graphic_eq", "Graphic Equalizer (10 Bands)", A_FILTER, geq(&GEQ10_LABELS)),
+        audio("graphic_eq_15", "Graphic Equalizer (15 Bands)", A_FILTER, geq(&GEQ15_LABELS)),
         audio("graphic_eq_20", "Graphic Equalizer (20 Bands)", A_FILTER, geq(&GEQ20_LABELS)),
         audio("graphic_eq_30", "Graphic Equalizer (30 Bands)", A_FILTER, geq(&GEQ30_LABELS)),
+        audio(
+            "voice_cleanup",
+            "Voice Cleanup (Scarlet / Moan)",
+            A_NOISE,
+            vec![
+                hz("rumble_hz", "Rumble High-Pass", 80.0, 20.0, 200.0),
+                ch("hum_freq", "Mains Hum", &["Off", "50 Hz", "60 Hz"], 2),
+                pct("noise_reduction", "Noise Reduction", 65.0, 0.0, 100.0),
+                pct("clarity", "Voice Clarity", 35.0, 0.0, 100.0),
+                pct("original_mix", "Original Mix", 20.0, 0.0, 100.0),
+            ],
+        ),
+        audio(
+            "normalizer",
+            "Loudness Normalizer",
+            A_AMP,
+            vec![
+                ch("mode", "Mode", &["One-Pass Dynamic", "Two-Pass Loudness"], 0),
+                db("target_lufs", "Target Loudness", -14.0, -30.0, 0.0),
+                db("measured_lufs", "Measured Loudness", -14.0, -60.0, 0.0),
+                db("max_gain_db", "Max Boost", 12.0, 0.0, 24.0),
+                db("true_peak_db", "True Peak Ceiling", -1.0, -6.0, 0.0),
+                db("noise_gate_db", "Noise Floor Freeze", -52.0, -70.0, -30.0),
+            ],
+        ),
         audio("highpass", "Highpass", A_FILTER, vec![fs("cutoff", "Cutoff", 80.0, (20.0, 20000.0), (20.0, 2000.0), "Hz", 0)]),
         audio("lowpass", "Lowpass", A_FILTER, vec![fs("cutoff", "Cutoff", 8000.0, (20.0, 20000.0), (500.0, 20000.0), "Hz", 0)]),
         audio("notch", "Notch Filter", A_FILTER, notch_filter()),

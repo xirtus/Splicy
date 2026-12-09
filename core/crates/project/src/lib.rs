@@ -120,6 +120,52 @@ pub struct Project {
     /// instructions for whoever opens it next, frame numbers and the like. Schema v15.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub notes: String,
+    /// Reusable Brand Styles (Scarlet): colour look, transition, audio cleanup & loudness presets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub brand_styles: Vec<BrandStyle>,
+}
+
+/// Reusable Brand Style bundle (Scarlet): combines colour look/LUT, transition style,
+/// voice cleanup preset, loudness target, and caption styling so edits stay consistent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BrandStyle {
+    pub name: String,
+    /// Natural-language colour look prompt (e.g. `"warmer and softer"`, `"faded film"`).
+    pub look_prompt: String,
+    /// Optional project LUT reference (`"lib:<id>"` or `"builtin:<id>"`).
+    pub lut_ref: String,
+    /// Default video transition id (`"cross_dissolve"`, `"dip_to_black"`, `"push"`, `"wipe"`, ...).
+    pub transition_id: String,
+    /// Default transition duration in seconds.
+    pub transition_sec: f64,
+    /// Voice cleanup preset (`"natural"`, `"podcast_clean"`, `"broadcast_voice"`, `"noisy_room"`).
+    pub voice_preset: String,
+    /// Fraction of original dry audio kept (`0..100`, default `20.0`).
+    pub original_mix: f64,
+    /// Target integrated loudness in LUFS (default `-14.0`).
+    pub target_lufs: f64,
+    /// True-peak ceiling in dBTP (default `-1.0`).
+    pub true_peak_db: f64,
+    /// Caption accent colour (hex `#rrggbb`).
+    pub caption_accent: String,
+}
+
+impl Default for BrandStyle {
+    fn default() -> Self {
+        Self {
+            name: "Default Brand".into(),
+            look_prompt: "clean daylight".into(),
+            lut_ref: String::new(),
+            transition_id: "cross_dissolve".into(),
+            transition_sec: 0.5,
+            voice_preset: "natural".into(),
+            original_mix: 20.0,
+            target_lufs: -14.0,
+            true_peak_db: -1.0,
+            caption_accent: "#ff4f9a".into(),
+        }
+    }
 }
 
 impl Default for Project {
@@ -149,6 +195,7 @@ impl Project {
             source_graphics: BTreeMap::new(),
             narrations: BTreeMap::new(),
             notes: String::new(),
+            brand_styles: Vec::new(),
         }
     }
 

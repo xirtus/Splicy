@@ -410,6 +410,138 @@ impl AudioEffect for Limiter {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+
+/// One-pass dynamic speech leveler & two-pass loudness normalizer with true-peak ceiling
+/// (Scarlet `/even-levels` + Moan `SpeechLeveler`).
+///
+/// * **One-Pass Dynamic** mode tracks short-term RMS energy and gently steers speech toward
+///   `target_lufs` while freezing gain below `noise_gate_db` so silent room-tone pauses are
+///   never boosted.
+/// * **Two-Pass Loudness** mode applies the exact offset `(target_lufs - measured_lufs)` clamped
+///   by `max_gain_db` and protects peaks at `true_peak_db`.
+pub struct Normalizer {
+    pv: ParamValues,
+    two_pass: bool,
+    target_lufs: f32,
+    measured_lufs: f32,
+    max_gain_db: f32,
+    ceiling: f32,
+    noise_gate_db: f32,
+    env_ms: f32,
+    gain_db: f32,
+    att_coef: f32,
+    rel_coef: f32,
+    rms_coef: f32,
+}
+
+impl Normalizer {
+    pub const PARAMS: &'static [ParamSpec] = &[
+        ParamSpec::choice("mode", "Mode", &["One-Pass Dynamic", "Two-Pass Loudness"], 0),
+        ParamSpec::new("target_lufs", "Target Loudness", -30.0, 0.0, -14.0, Unit::Decibels),
+        ParamSpec::new("measured_lufs", "Measured Loudness", -60.0, 0.0, -14.0, Unit::Decibels),
+        ParamSpec::new("max_gain_db", "Max Boost", 0.0, 24.0, 12.0, Unit::Decibels),
+        ParamSpec::new("true_peak_db", "True Peak Ceiling", -6.0, 0.0, -1.0, Unit::Decibels),
+        ParamSpec::new("noise_gate_db", "Noise Floor Freeze", -70.0, -30.0, -52.0, Unit::Decibels),
+    ];
+
+    pub fn new(sample_rate: f32, _channels: usize) -> Self {
+        let mut s = Normalizer {
+            pv: ParamValues::new(Self::PARAMS),
+            two_pass: false,
+            target_lufs: -14.0,
+            measured_lufs: -14.0,
+            max_gain_db: 12.0,
+            ceiling: db_to_gain(-1.0),
+            noise_gate_db: -52.0,
+            env_ms: 0.0,
+            gain_db: 0.0,
+            att_coef: coef(40.0, sample_rate),
+            rel_coef: coef(400.0, sample_rate),
+            rms_coef: coef(120.0, sample_rate),
+        };
+        s.apply_params(true);
+        s
+    }
+
+    fn apply_params(&mut self, snap: bool) {
+        self.two_pass = self.pv.idx("mode") == 1;
+        self.target_lufs = self.pv.v("target_lufs");
+        self.measured_lufs = self.pv.v("measured_lufs");
+        self.max_gain_db = self.pv.v("max_gain_db");
+        self.ceiling = db_to_gain(self.pv.v("true_peak_db")).clamp(0.1, 1.0);
+        self.noise_gate_db = self.pv.v("noise_gate_db");
+        if snap && self.two_pass {
+            self.gain_db = (self.target_lufs - self.measured_lufs).clamp(-24.0, self.max_gain_db);
+        }
+    }
+}
+
+impl AudioEffect for Normalizer {
+    param_plumbing!("normalizer");
+    fn reset(&mut self) {
+        self.env_ms = 0.0;
+        self.gain_db = if self.two_pass {
+            (self.target_lufs - self.measured_lufs).clamp(-24.0, self.max_gain_db)
+        } else {
+            0.0
+        };
+    }
+    fn process(&mut self, channels: &mut [&mut [f32]]) {
+        let n = block_len(channels);
+        if n == 0 || channels.is_empty() {
+            return;
+        }
+        let inv_ch = 1.0 / channels.len() as f32;
+        let ceil = self.ceiling;
+        let knee_start = ceil * 0.85;
+        let knee_span = (ceil - knee_start).max(1e-5);
+        for i in 0..n {
+            let mut sq = 0.0f32;
+            for ch in channels.iter() {
+                let x = ch[i];
+                if x.is_finite() {
+                    sq += x * x;
+                }
+            }
+            sq *= inv_ch;
+            let g_lin = if self.two_pass {
+                let target_g = (self.target_lufs - self.measured_lufs).clamp(-24.0, self.max_gain_db);
+                self.gain_db += (target_g - self.gain_db) * (1.0 - self.att_coef);
+                db_to_gain(self.gain_db)
+            } else {
+                self.env_ms = self.rms_coef * self.env_ms + (1.0 - self.rms_coef) * sq;
+                if self.env_ms < 1e-18 || !self.env_ms.is_finite() {
+                    self.env_ms = 0.0;
+                }
+                let rms_db = if self.env_ms > 1e-12 { 10.0 * self.env_ms.log10() } else { -120.0 };
+                let desired = if rms_db >= self.noise_gate_db {
+                    (self.target_lufs - rms_db).clamp(-24.0, self.max_gain_db)
+                } else {
+                    // Below noise floor: gently relax toward 0 dB instead of boosting room tone.
+                    0.0
+                };
+                let c = if desired < self.gain_db { self.att_coef } else { self.rel_coef };
+                self.gain_db = c * self.gain_db + (1.0 - c) * desired;
+                db_to_gain(self.gain_db)
+            };
+            for ch in channels.iter_mut() {
+                let raw = ch[i];
+                let x = if raw.is_finite() { raw * g_lin } else { 0.0 };
+                let ax = x.abs();
+                let y = if ax <= knee_start {
+                    x
+                } else {
+                    let over = (ax - knee_start) / knee_span;
+                    let shaped = knee_start + knee_span * (over / (1.0 + over));
+                    x.signum() * shaped.min(ceil)
+                };
+                ch[i] = y;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
