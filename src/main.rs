@@ -178,6 +178,8 @@ fn pass(app: &mut FilmcraftApp, frame: &mut eframe::Frame, ctx: &egui::Context, 
 
 #[cfg(target_os = "hermit")]
 fn main() {
+    let gpu = filmcraft_gpu::GpuEngine::probe();
+    say(&format!("[splicy.studio.gpu] name={} backend={:?} hw={}", gpu.info().name, gpu.info().backend, gpu.is_hardware_gpu()));
     filmcraft_ui_egui::brand::set_mark(mark());
     let mut app = FilmcraftApp::new(session());
     let mut frame = eframe::Frame::new();
@@ -187,6 +189,11 @@ fn main() {
 
 #[cfg(not(target_os = "hermit"))]
 fn main() {
+    if std::env::args().any(|a| a == "--gpu-info") {
+        let gpu = filmcraft_gpu::GpuEngine::probe();
+        println!("{}", serde_json::to_string_pretty(gpu.info()).unwrap_or_default());
+        return;
+    }
     let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("--") && (a.ends_with(".png") || a.parse::<usize>().is_ok())).collect();
     let out = args.first().cloned().unwrap_or_else(|| "splicy-studio.png".into());
     let width: usize = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(1280);

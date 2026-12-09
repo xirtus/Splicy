@@ -22,6 +22,7 @@ path = "src/main.rs"
 # Splicy's editing core (core/: FilmCraft's engine and interface, MIT OR Apache-2.0, carrying
 # Splicy's name).
 filmcraft-engine = { path = "core/crates/engine" }
+filmcraft-gpu = { path = "shims/filmcraft-gpu" }
 filmcraft-time = { path = "core/crates/time" }
 filmcraft-ui-egui = { path = "core/crates/ui-egui" }
 egui = "0.37"

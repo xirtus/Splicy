@@ -3,8 +3,14 @@ name = "filmcraft-gpu"
 version = "0.20.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "The GPU compositor interface with no GPU behind it: Splicy composites on the CPU"
+description = "Splicy GPU compositor & WGSL compute engine (Metal / Vulkan / DX12 on desktop, native SexOS GPU bridge on SexOS)"
 
 [dependencies]
 eframe = { version = "0.37", path = "../eframe" }
 filmcraft-render = { path = "../../core/crates/render" }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(not(target_os = "hermit"))'.dependencies]
+wgpu = "24"
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
