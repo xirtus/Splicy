@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0). Defaults to ref name.'
+        description: 'Release tag (e.g. v0.2.0). Defaults to ref name.'
         required: false
         type: string
 
@@ -29,10 +29,6 @@ jobs:
             target: aarch64-apple-darwin
             archive: tar.gz
             bin_ext: ''
-          - os: macos-13
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            bin_ext: ''
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
@@ -45,6 +41,10 @@ jobs:
             target: x86_64-pc-windows-msvc
             archive: zip
             bin_ext: '.exe'
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+            bin_ext: '.exe'
 
     steps:
       - name: Resolve release tag
@@ -55,11 +55,10 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       # Splicy Studio references SexOS workspace crates via relative path (../../crates/sex-egui).
-      # Check out SexOS as the parent tree and mount this Splicy Studio revision at apps/splicy-studio.
       - name: Checkout SexOS workspace
         uses: actions/checkout@v4
         with:
-          repository: xirtus/sexos
+          repository: Xaebia/sexos
           path: sexos
           submodules: false
 
@@ -69,7 +68,7 @@ jobs:
           path: sexos/apps/splicy-studio
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@nightly-2026-07-22
         with:
           targets: ${{ matrix.target }}
 
@@ -83,6 +82,7 @@ jobs:
         shell: bash
         working-directory: sexos/apps/splicy-studio
         run: |
+          cargo update --workspace --quiet
           cargo build --release --target ${{ matrix.target }}
 
       - name: Package archive (tar.gz)
@@ -97,7 +97,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/splicy-studio${{ matrix.bin_ext }}" "${STAGE}/"
           cp README.md LICENSE core/NOTICE "${STAGE}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
-          (cd dist && shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256" 2>/dev/null || shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
           rm -rf "${STAGE}"
 
       - name: Package archive (zip)
@@ -128,7 +128,7 @@ jobs:
           if-no-files-found: error
 
   sexos:
-    name: Package SexOS (x86_64-sex-std) Release Metadata
+    name: Build SexOS (x86_64-sex-std)
     runs-on: ubuntu-24.04
     steps:
       - name: Resolve release tag
@@ -138,48 +138,51 @@ jobs:
           TAG="${{ inputs.tag || github.ref_name }}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      # Placeholder job for the SexOS native PIE image (x86_64-sex-std).
-      # SexOS builds and QEMU-verifies the <=32 MiB PIE binary inside xirtus/sexos via:
-      #   bash scripts/build_splicy_studio.sh
-      #   python3 scripts/program_splicy_studio_gate.py
-      # Replace or extend this step to attach the compiled PIE artifact directly when
-      # building on a runner with the nightly SexOS std toolchain configured.
-      - name: Generate SexOS x86_64-sex-std release manifest
+      - name: Checkout SexOS workspace
+        uses: actions/checkout@v4
+        with:
+          repository: Xaebia/sexos
+          path: sexos
+          submodules: false
+
+      - name: Checkout Splicy Studio
+        uses: actions/checkout@v4
+        with:
+          path: sexos/apps/splicy-studio
+
+      - name: Install SexOS Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@nightly-2026-07-22
+        with:
+          components: rust-src
+
+      - name: Build SexOS PIE binary (x86_64-sex-std)
         shell: bash
+        working-directory: sexos
         run: |
+          bash scripts/build_splicy_studio.sh
           TAG="${{ steps.meta.outputs.tag }}"
-          mkdir -p dist
-          OUT="dist/splicy-studio-${TAG}-x86_64-sex-std.txt"
-          cat <<EOF > "${OUT}"
-          Splicy Studio ${TAG} — SexOS Native PIE Program Image (x86_64-sex-std)
-          ======================================================================
+          PKG="splicy-studio-${TAG}-x86_64-sex-std"
+          STAGE="apps/splicy-studio/dist/${PKG}"
+          mkdir -p "${STAGE}"
+          cp "apps/splicy-studio/target/x86_64-sex-std/release/splicy-studio" "${STAGE}/"
+          cp apps/splicy-studio/README.md apps/splicy-studio/LICENSE apps/splicy-studio/core/NOTICE "${STAGE}/"
+          tar -C apps/splicy-studio/dist -czf "apps/splicy-studio/dist/${PKG}.tar.gz" "${PKG}"
+          (cd apps/splicy-studio/dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          rm -rf "${STAGE}"
 
-          Target:      x86_64-sex-std (PIE, <= 32 MiB program image, fat LTO)
-          Superproject: https://github.com/xirtus/sexos
-          Releases:     https://github.com/xirtus/sexos/releases
-
-          Build from source inside xirtus/sexos:
-            git clone --recurse-submodules https://github.com/xirtus/sexos
-            cd sexos
-            bash scripts/build_splicy_studio.sh
-
-          QEMU Verification Gate:
-            python3 scripts/program_splicy_studio_gate.py
-          EOF
-          (cd dist && shasum -a 256 "splicy-studio-${TAG}-x86_64-sex-std.txt" > "splicy-studio-${TAG}-x86_64-sex-std.txt.sha256")
-
-      - name: Upload SexOS release metadata
+      - name: Upload SexOS artifact
         uses: actions/upload-artifact@v4
         with:
           name: splicy-studio-x86_64-sex-std
           path: |
-            dist/*.txt
-            dist/*.sha256
+            sexos/apps/splicy-studio/dist/*.tar.gz
+            sexos/apps/splicy-studio/dist/*.sha256
           if-no-files-found: error
 
   release:
     name: Publish GitHub Release
     needs: [build, sexos]
+    if: always() && (needs.build.result == 'success' || needs.sexos.result == 'success')
     runs-on: ubuntu-24.04
     steps:
       - name: Resolve release tag
@@ -215,15 +218,15 @@ jobs:
 
             ### Downloads
             - **macOS (Apple Silicon):** `splicy-studio-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.tar.gz`
-            - **macOS (Intel):** `splicy-studio-${{ steps.meta.outputs.tag }}-x86_64-apple-darwin.tar.gz`
             - **Linux (x86_64):** `splicy-studio-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.tar.gz`
             - **Linux (ARM64):** `splicy-studio-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.tar.gz`
             - **Windows (x86_64):** `splicy-studio-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.zip`
-            - **SexOS (`x86_64-sex-std` native PIE):** See `splicy-studio-${{ steps.meta.outputs.tag }}-x86_64-sex-std.txt` and [xirtus/sexos releases](https://github.com/xirtus/sexos/releases).
+            - **Windows (ARM64):** `splicy-studio-${{ steps.meta.outputs.tag }}-aarch64-pc-windows-msvc.zip`
+            - **SexOS (`x86_64-sex-std` native PIE):** `splicy-studio-${{ steps.meta.outputs.tag }}-x86_64-sex-std.tar.gz`
 
             Verify archive integrity with `SHA256SUMS.txt`.
           files: |
             artifacts/*.tar.gz
             artifacts/*.zip
-            artifacts/*.txt
             artifacts/*.sha256
+            artifacts/SHA256SUMS.txt

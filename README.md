@@ -143,11 +143,11 @@ Prebuilt binaries and SHA-256 checksums are published on the [**GitHub Releases*
 | Platform | Architecture / Target | Package | Download |
 | :--- | :--- | :--- | :--- |
 | **macOS** (Apple Silicon) | `aarch64-apple-darwin` | `.tar.gz` + `.sha256` | [Latest macOS ARM64](https://github.com/xirtus/Splicy/releases/latest) |
-| **macOS** (Intel) | `x86_64-apple-darwin` | `.tar.gz` + `.sha256` | [Latest macOS x86_64](https://github.com/xirtus/Splicy/releases/latest) |
 | **Linux** (x86_64) | `x86_64-unknown-linux-gnu` | `.tar.gz` + `.sha256` | [Latest Linux x86_64](https://github.com/xirtus/Splicy/releases/latest) |
 | **Linux** (ARM64) | `aarch64-unknown-linux-gnu` | `.tar.gz` + `.sha256` | [Latest Linux ARM64](https://github.com/xirtus/Splicy/releases/latest) |
 | **Windows** (x86_64) | `x86_64-pc-windows-msvc` | `.zip` + `.sha256` | [Latest Windows x64](https://github.com/xirtus/Splicy/releases/latest) |
-| **SexOS** (Native PIE) | `x86_64-sex-std` | Native PIE program image (≤ 32 MiB) | [SexOS Release / Build](https://github.com/xirtus/sexos/releases) |
+| **Windows** (ARM64) | `aarch64-pc-windows-msvc` | `.zip` + `.sha256` | [Latest Windows ARM64](https://github.com/xirtus/Splicy/releases/latest) |
+| **SexOS** (x86_64 PIE) | `x86_64-sex-std` | `.tar.gz` + `.sha256` (≤ 32 MiB PIE) | [Latest SexOS x86_64](https://github.com/xirtus/Splicy/releases/latest) |
 
 > **Verify Downloads:** Every release includes a `SHA256SUMS.txt` file. Verify with `shasum -a 256 -c SHA256SUMS.txt` (macOS/Linux) or `Get-FileHash` (Windows PowerShell).
 
