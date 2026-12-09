@@ -1,0 +1,217 @@
+//! Live VJ Workstation panel (`PanelKind::VjWorkstation`):
+//! Resolume Arena / ArKaos GrandVJ-style non-linear clip trigger matrix, column launch,
+//! per-layer blend mode / opacity / bus / ChromaKey / LumaKey controls, A/B crossfader,
+//! BPM Tap Tempo, Master Blackout/Strobe/Freeze, and Live Augmentation FX Rack.
+
+use egui::{Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use filmcraft_engine::vj::{VjBlendMode, VjBus};
+use serde_json::{Value, json};
+
+use crate::FilmcraftApp;
+use crate::theme::Tokens;
+
+const PAD: f32 = 10.0;
+
+pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
+    let t = app.tokens;
+    ui.painter().rect_filled(rect, 0.0, t.panel_bg);
+    let mut actions: Vec<(String, Value)> = Vec::new();
+    let deck = app.session.vj.clone();
+    let now_ms = app.now() * 1000.0;
+
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(PAD)).id_salt("vj-workstation"));
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
+        // ---- Top transport / BPM / Master bar
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("VJ WORKSTATION").font(Tokens::semibold(13.0)).color(t.accent));
+            ui.separator();
+            ui.label(egui::RichText::new(format!("{:.1} BPM", deck.bpm)).font(Tokens::semibold(12.5)).color(t.text));
+            if ui.button("Tap Tempo").clicked() {
+                actions.push(("vj.tapTempo".into(), json!({"nowMs": now_ms})));
+            }
+            if ui.button("Populate Deck").clicked() {
+                actions.push(("vj.populateDemoDeck".into(), json!({})));
+            }
+            if ui.button("Clear All").clicked() {
+                actions.push(("vj.clearAll".into(), json!({})));
+            }
+            ui.separator();
+            let blackout_lbl = if deck.blackout { "BLACKOUT [ON]" } else { "Blackout" };
+            if ui.selectable_label(deck.blackout, blackout_lbl).clicked() {
+                actions.push(("vj.setMaster".into(), json!({"blackout": !deck.blackout})));
+            }
+            let strobe_lbl = if deck.strobe { "STROBE [ON]" } else { "Strobe" };
+            if ui.selectable_label(deck.strobe, strobe_lbl).clicked() {
+                actions.push(("vj.setMaster".into(), json!({"strobe": !deck.strobe})));
+            }
+            let freeze_lbl = if deck.freeze { "FREEZE [ON]" } else { "Freeze" };
+            if ui.selectable_label(deck.freeze, freeze_lbl).clicked() {
+                actions.push(("vj.setMaster".into(), json!({"freeze": !deck.freeze})));
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // ---- A/B Crossfader & Master Opacity
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("A/B Crossfader").color(t.text_dim).size(11.5));
+            let mut xf = deck.crossfader;
+            if ui.add(egui::Slider::new(&mut xf, 0.0..=1.0).text("A ↔ B")).changed() {
+                actions.push(("vj.setCrossfader".into(), json!({"value": xf})));
+            }
+            ui.separator();
+            let mut master = deck.master_opacity;
+            if ui.add(egui::Slider::new(&mut master, 0.0..=1.0).text("Master")).changed() {
+                actions.push(("vj.setMaster".into(), json!({"opacity": master})));
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // ---- Column Launch Header (Resolume Scene Launch)
+        let n_cols = deck.layers.first().map(|l| l.clips.len()).unwrap_or(8).max(1);
+        let strip_w = 180.0f32;
+        let pad_gap = 4.0f32;
+        let grid_w = (ui.available_width() - strip_w - 8.0).max(200.0);
+        let pad_w = ((grid_w - pad_gap * (n_cols as f32 - 1.0)) / n_cols as f32).max(48.0);
+
+        ui.horizontal(|ui| {
+            ui.allocate_space(vec2(strip_w, 20.0));
+            for col in 0..n_cols {
+                if ui.add_sized([pad_w, 20.0], egui::Button::new(format!("Col {}", col + 1))).clicked() {
+                    actions.push(("vj.triggerColumn".into(), json!({"col": col})));
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+
+        // ---- Layer Strips + Clip Trigger Pad Matrix
+        for layer in &deck.layers {
+            ui.horizontal(|ui| {
+                // Layer mixer strip
+                ui.vertical(|ui| {
+                    ui.set_width(strip_w);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&layer.name).font(Tokens::semibold(11.5)).color(t.text));
+                        if ui.small_button("■").on_hover_text("Stop Layer").clicked() {
+                            actions.push(("vj.stopLayer".into(), json!({"layer": layer.index})));
+                        }
+                        if ui.selectable_label(layer.muted, "M").clicked() {
+                            actions.push(("vj.setLayer".into(), json!({"layer": layer.index, "muted": !layer.muted})));
+                        }
+                        if ui.selectable_label(layer.solo, "S").clicked() {
+                            actions.push(("vj.setLayer".into(), json!({"layer": layer.index, "solo": !layer.solo})));
+                        }
+                        let next_bus = match layer.bus {
+                            VjBus::A => "B",
+                            VjBus::B => "Bypass",
+                            VjBus::Bypass => "A",
+                        };
+                        let bus_lbl = match layer.bus {
+                            VjBus::A => "A",
+                            VjBus::B => "B",
+                            VjBus::Bypass => "—",
+                        };
+                        if ui.small_button(bus_lbl).on_hover_text("Cycle A / B / Bypass bus").clicked() {
+                            actions.push(("vj.setLayer".into(), json!({"layer": layer.index, "bus": next_bus})));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let mut op = layer.opacity;
+                        if ui.add_sized([86.0, 16.0], egui::Slider::new(&mut op, 0.0..=1.0).show_value(false)).changed() {
+                            actions.push(("vj.setLayer".into(), json!({"layer": layer.index, "opacity": op})));
+                        }
+                        let next_bm_idx = (VjBlendMode::ALL.iter().position(|b| *b == layer.blend_mode).unwrap_or(0) + 1) % VjBlendMode::ALL.len();
+                        if ui.small_button(layer.blend_mode.label()).clicked() {
+                            actions.push(("vj.setLayer".into(), json!({"layer": layer.index, "blendMode": VjBlendMode::ALL[next_bm_idx].label()})));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(layer.chroma_key.enabled, "Chroma").clicked() {
+                            actions.push(("vj.setChromaKey".into(), json!({"layer": layer.index, "enabled": !layer.chroma_key.enabled})));
+                        }
+                        if ui.selectable_label(layer.luma_key.enabled, "Luma").clicked() {
+                            actions.push(("vj.setLumaKey".into(), json!({"layer": layer.index, "enabled": !layer.luma_key.enabled})));
+                        }
+                        if ui.selectable_label(layer.warp.enabled, "Warp").clicked() {
+                            actions.push(("vj.setWarp".into(), json!({"layer": layer.index, "enabled": !layer.warp.enabled})));
+                        }
+                    });
+                });
+
+                // Clip trigger pads
+                for (col, slot_opt) in layer.clips.iter().enumerate() {
+                    let active = layer.active_col == Some(col);
+                    let (r, resp) = ui.allocate_exact_size(vec2(pad_w, 52.0), Sense::click());
+                    let bg = if active {
+                        t.accent
+                    } else if slot_opt.is_some() {
+                        if resp.hovered() { t.hover } else { t.field_bg }
+                    } else {
+                        t.panel_bg
+                    };
+                    let p = ui.painter();
+                    p.rect_filled(r, 4.0, bg);
+                    p.rect_stroke(r, 4.0, Stroke::new(if active { 2.0 } else { 1.0 }, if active { Color32::WHITE } else { t.field_border }), StrokeKind::Inside);
+                    if let Some(slot) = slot_opt {
+                        if let Some(k) = &slot.trigger_key {
+                            p.text(pos2(r.min.x + 4.0, r.min.y + 4.0), egui::Align2::LEFT_TOP, format!("[{k}]"), Tokens::semibold(9.5), if active { Color32::BLACK } else { t.text_dim });
+                        }
+                        let short: String = slot.name.chars().take(10).collect();
+                        p.text(r.center() + vec2(0.0, 5.0), egui::Align2::CENTER_CENTER, short, Tokens::ui(10.0), if active { Color32::BLACK } else { t.text });
+                    } else {
+                        p.text(r.center(), egui::Align2::CENTER_CENTER, "—", Tokens::ui(10.0), t.text_faint);
+                    }
+                    if resp.clicked() {
+                        actions.push(("vj.triggerClip".into(), json!({"layer": layer.index, "col": col})));
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        // ---- Live Augmentation FX Rack (Master / Quick Add)
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Live Master FX:").font(Tokens::semibold(11.5)).color(t.text));
+            for (kind, label) in [
+                ("rgb_split", "+ RGB Split"),
+                ("crt_vhs", "+ CRT / VHS"),
+                ("kaleidoscope", "+ Kaleidoscope"),
+                ("pixelate", "+ Pixelate"),
+                ("strobe", "+ Strobe"),
+                ("edge_glow", "+ Edge Glow"),
+            ] {
+                if ui.small_button(label).clicked() {
+                    actions.push(("vj.addEffect".into(), json!({"kind": kind})));
+                }
+            }
+        });
+
+        if !deck.master_fx.is_empty() {
+            ui.add_space(4.0);
+            for (idx, fx) in deck.master_fx.iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(format!("#{} {}", idx + 1, fx.name)).font(Tokens::semibold(11.0)).color(t.accent));
+                    for (k, &v) in &fx.params {
+                        let mut val = v;
+                        let max = if k.contains("deg") { 360.0 } else if k.contains("px") || k.contains("size") || k.contains("segments") { 32.0 } else { 1.0 };
+                        if ui.add(egui::Slider::new(&mut val, 0.0..=max).text(k)).changed() {
+                            actions.push(("vj.setEffectParam".into(), json!({"index": idx, "param": k, "value": val})));
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    for (cmd, p) in actions {
+        if let Err(e) = app.session.execute(&cmd, p) {
+            app.ui.status = e.to_string();
+        }
+    }
+}

@@ -1,0 +1,134 @@
+use filmcraft_engine::{Session, demo};
+use serde_json::json;
+
+#[test]
+fn vj_workstation_live_mixing_triggers_keying_fx_isf_warp_and_tempo() {
+    let mut s = Session::default();
+    let (proj, seq_id) = demo::demo_project(&s.media);
+    s.project = std::sync::Arc::new(proj);
+    s.state.active_sequence = Some(seq_id);
+
+    // 1. Populate 4x8 Resolume/ArKaos demo deck from project media
+    let pop = s.execute("vj.populateDemoDeck", json!({})).unwrap();
+    assert_eq!(pop["filledPads"], 32);
+    assert_eq!(pop["layers"], 4);
+
+    // 2. Keyboard trigger ("Q" -> Layer 1, Col 0) & Column scene launch
+    let kt = s.execute("vj.keyTrigger", json!({"key": "q", "pressed": true})).unwrap();
+    assert_eq!(kt["triggered"].as_array().unwrap().len(), 1);
+    assert_eq!(s.vj.layers[1].active_col, Some(0));
+
+    let col = s.execute("vj.triggerColumn", json!({"col": 3})).unwrap();
+    assert_eq!(col["launchedLayers"], 4);
+    assert!(s.vj.layers.iter().all(|l| l.active_col == Some(3)));
+
+    // 3. A/B Crossfader & Layer blend modes / opacity / solo / mute
+    s.execute("vj.setCrossfader", json!({"value": 0.0})).unwrap();
+    let insp = s.execute("vj.inspect", json!({})).unwrap();
+    let eff = insp["effectiveOpacities"].as_array().unwrap();
+    // Layer 0 is Bus A (gain 1.0), Layer 1 is Bus B (gain 0.0)
+    assert!((eff[0].as_f64().unwrap() - 1.0).abs() < 1e-4);
+    assert!(eff[1].as_f64().unwrap().abs() < 1e-4);
+
+    s.execute("vj.setLayer", json!({"layer": 1, "blendMode": "Screen", "bus": "Bypass", "opacity": 0.8})).unwrap();
+    assert_eq!(s.vj.layers[1].blend_mode.label(), "Screen");
+
+    // 4. Live ChromaKey & LumaKey
+    let ck = s
+        .execute("vj.setChromaKey", json!({"layer": 0, "enabled": true, "keyRgb": [0.0, 1.0, 0.0], "similarity": 0.35, "spill": 0.6}))
+        .unwrap();
+    assert_eq!(ck["chromaKey"]["enabled"], true);
+
+    let lk = s.execute("vj.setLumaKey", json!({"layer": 1, "enabled": true, "minLuma": 0.12, "invert": true})).unwrap();
+    assert_eq!(lk["lumaKey"]["enabled"], true);
+    assert_eq!(lk["lumaKey"]["invert"], true);
+
+    // 5. Live VJ Augmentation FX & Parameter control
+    let fx0 = s.execute("vj.addEffect", json!({"kind": "rgb_split", "params": {"offset_px": 10.0}})).unwrap();
+    assert_eq!(fx0["index"], 0);
+    s.execute("vj.addEffect", json!({"layer": 0, "kind": "kaleidoscope", "params": {"segments": 8.0}})).unwrap();
+    s.execute("vj.setEffectParam", json!({"index": 0, "param": "offset_px", "value": 14.0})).unwrap();
+    assert!((s.vj.master_fx[0].params["offset_px"] - 14.0).abs() < 1e-4);
+
+    // 6. Vidvox ISF (.fs) Shader JSON header ingestion
+    let isf_src = r#"/*{
+        "DESCRIPTION": "Neon Scanline Pulse",
+        "ISFVSN": "2",
+        "INPUTS": [
+            {"NAME": "intensity", "TYPE": "float", "DEFAULT": 0.75, "MIN": 0.0, "MAX": 1.0},
+            {"NAME": "invert", "TYPE": "bool", "DEFAULT": false}
+        ]
+    }*/
+    void main() { gl_FragColor = IMG_THIS_PIXEL(inputImage); }"#;
+    let isf = s.execute("vj.loadIsf", json!({"layer": 0, "source": isf_src})).unwrap();
+    assert_eq!(isf["name"], "Neon Scanline Pulse");
+    assert_eq!(isf["inputs"].as_array().unwrap().len(), 2);
+
+    // 7. 4-Corner Projection Mapping Warp
+    let warp = s
+        .execute(
+            "vj.setWarp",
+            json!({"layer": 0, "enabled": true, "corners": [[0.05, 0.05], [0.95, 0.02], [0.98, 0.96], [0.02, 0.95]]}),
+        )
+        .unwrap();
+    assert_eq!(warp["warp"]["enabled"], true);
+
+    // 8. Tap Tempo (500 ms interval = 120 BPM) & Audio-Reactive Bands & Blackout
+    s.execute("vj.tapTempo", json!({"nowMs": 1000.0})).unwrap();
+    let tap = s.execute("vj.tapTempo", json!({"nowMs": 1500.0})).unwrap();
+    assert!((tap["bpm"].as_f64().unwrap() - 120.0).abs() < 0.5);
+
+    s.execute("vj.setAudioLevels", json!({"bass": 0.9, "mid": 0.5, "high": 0.3, "beatPulse": 1.0})).unwrap();
+    assert!((s.vj.audio_levels.bass - 0.9).abs() < 1e-4);
+
+    s.execute("vj.setMaster", json!({"blackout": true})).unwrap();
+    let insp_blk = s.execute("vj.inspect", json!({})).unwrap();
+    assert!(insp_blk["effectiveOpacities"].as_array().unwrap().iter().all(|v| v.as_f64().unwrap() == 0.0));
+}
+
+#[test]
+fn vj_pixel_fx_and_isf_parser_work_end_to_end() {
+    use filmcraft_engine::render::image::Image;
+    use filmcraft_engine::render::vj_fx::{
+        IsfShaderSpec, apply_chroma_key, apply_crt_vhs, apply_edge_glow, apply_kaleidoscope, apply_luma_key, apply_pixelate, apply_quad_warp, apply_rgb_split,
+        apply_strobe,
+    };
+
+    // Pure green frame -> chromakey turns it transparent
+    let mut green = Image::filled(16, 16, [0.0, 1.0, 0.0, 1.0]);
+    apply_chroma_key(&mut green, [0.0, 1.0, 0.0], 0.35, 0.1, 0.5);
+    assert!(green.get(8, 8)[3] < 0.05, "green screen pixel should key out");
+
+    // Dark frame -> lumakey turns it transparent
+    let mut dark = Image::filled(16, 16, [0.02, 0.02, 0.02, 1.0]);
+    apply_luma_key(&mut dark, 0.1, 1.0, 0.05, false);
+    assert!(dark.get(8, 8)[3] < 0.05, "dark pixel should luma-key out");
+
+    // Live FX processors preserve dimensions & stay finite
+    let src = Image::filled(16, 16, [0.8, 0.2, 0.5, 1.0]);
+    let split = apply_rgb_split(&src, 3.0, 0.0);
+    let crt = apply_crt_vhs(&split, 0.5, 0.2, 1.0);
+    let kal = apply_kaleidoscope(&crt, 6, 30.0);
+    let pix = apply_pixelate(&kal, 4);
+    let glow = apply_edge_glow(&pix, 0.2, [0.0, 1.0, 1.0], 0.6);
+    let mut warped = apply_quad_warp(&glow, [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+    apply_strobe(&mut warped, 0.5, false);
+    assert_eq!((warped.w, warped.h), (16, 16));
+    assert!(warped.get(8, 8).iter().all(|v| v.is_finite()));
+
+    // Vidvox ISF JSON header parser
+    let isf = IsfShaderSpec::parse(
+        r#"/*{
+            "DESCRIPTION": "CRT Glitch",
+            "ISFVSN": "2",
+            "CATEGORIES": ["Retro", "Glitch"],
+            "INPUTS": [
+                {"NAME": "scanlines", "TYPE": "float", "DEFAULT": 0.5, "MIN": 0.0, "MAX": 1.0}
+            ]
+        }*/
+        void main() {}"#,
+    )
+    .unwrap();
+    assert_eq!(isf.description, "CRT Glitch");
+    assert_eq!(isf.inputs.len(), 1);
+}

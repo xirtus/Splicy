@@ -62,6 +62,7 @@ pub mod source_monitor;
 pub mod sync;
 pub mod transcript;
 pub mod trim;
+pub mod vj;
 pub mod voiceover;
 
 use std::sync::Arc;
@@ -596,6 +597,8 @@ pub struct Session {
     pub media_stamps: std::collections::HashMap<String, media_watch::Stamp>,
     /// The stamps being taken on a worker thread ([`Session::start_media_scan`]).
     pub media_scan: Option<media_watch::MediaScan>,
+    /// Live VJ Workstation deck (Resolume / ArKaos-style multi-layer clip mixer & FX rack).
+    pub vj: vj::VjDeck,
 }
 
 /// An export advanced a batch at a time on the host's thread ([`Session::pump_jobs`]).
@@ -691,6 +694,7 @@ impl Session {
             command_origin: None,
             media_stamps: Default::default(),
             media_scan: None,
+            vj: Default::default(),
         }
     }
 

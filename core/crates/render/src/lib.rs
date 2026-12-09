@@ -35,6 +35,7 @@ mod stretch;
 pub mod track;
 pub mod transitions;
 pub mod vfx;
+pub mod vj_fx;
 
 use std::sync::Arc;
 

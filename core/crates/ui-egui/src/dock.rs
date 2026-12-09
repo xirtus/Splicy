@@ -41,10 +41,11 @@ pub enum PanelKind {
     ReferenceMonitor,
     Timecode,
     ProjectNotes,
+    VjWorkstation,
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 28] = [
+    pub const ALL: [PanelKind; 29] = [
         PanelKind::Project,
         PanelKind::MediaBrowser,
         PanelKind::Libraries,
@@ -73,6 +74,7 @@ impl PanelKind {
         PanelKind::ReferenceMonitor,
         PanelKind::Timecode,
         PanelKind::ProjectNotes,
+        PanelKind::VjWorkstation,
     ];
     pub fn title(self) -> &'static str {
         match self {
@@ -104,6 +106,7 @@ impl PanelKind {
             PanelKind::ReferenceMonitor => "Reference Monitor",
             PanelKind::Timecode => "Timecode",
             PanelKind::ProjectNotes => "Project Notes",
+            PanelKind::VjWorkstation => "VJ Workstation",
         }
     }
     pub fn id(self) -> String {
@@ -151,8 +154,8 @@ fn vsplit(size: SplitSize, a: Node<PanelKind>, b: Node<PanelKind>) -> Node<Panel
     Node::Split { axis: SplitAxis::Vertical, size, first: Box::new(a), second: Box::new(b) }
 }
 
-pub const WORKSPACES: [&str; 10] =
-    ["Editing", "Assembly", "Color", "Effects", "Audio", "Captions and Graphics", "Vertical", "Learning", "Review", "All Panels"];
+pub const WORKSPACES: [&str; 11] =
+    ["Editing", "Assembly", "Color", "Effects", "Audio", "Captions and Graphics", "Vertical", "VJ Workstation", "Learning", "Review", "All Panels"];
 
 /// The user's workspaces file, beside `preferences.json` in the data directory.
 pub const WORKSPACES_FILE: &str = "workspaces.json";
@@ -498,6 +501,13 @@ fn workspace_root(name: &str) -> Node<PanelKind> {
                 bottom_editing(),
             ),
             tabs(&[Program], 0),
+        ),
+        // VJ Workstation (Resolume / ArKaos live performance layout):
+        // top: Live Stage Program Monitor + Effects/Scopes; bottom: VJ Clip Trigger Matrix & Mixer.
+        "VJ Workstation" => vsplit(
+            Ratio(0.46),
+            hsplit(Ratio(0.68), tabs(&[Program], 0), tabs(&[Effects, LumetriScopes, AudioMeters], 0)),
+            tabs(&[VjWorkstation, Project, Timeline], 0),
         ),
         "All Panels" => vsplit(
             Ratio(0.5),

@@ -4212,6 +4212,7 @@ fn build() -> Vec<CommandSpec> {
     v.extend(crate::essential_sound::commands());
     v.extend(crate::skills::commands());
     v.extend(crate::moan::commands());
+    v.extend(crate::vj::commands());
     v.extend(crate::color::commands());
     v.extend(crate::graphics::commands());
     v.extend(crate::graphic_templates::commands());
