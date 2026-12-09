@@ -64,6 +64,7 @@ jobs:
           submodules: false
           sparse-checkout: |
             crates
+            assets/fonts
 
       - name: Checkout Splicy Studio
         uses: actions/checkout@v4
