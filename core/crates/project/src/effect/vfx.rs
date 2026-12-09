@@ -1139,6 +1139,38 @@ fn vj_effects() -> Vec<EffectDef> {
                 ch("palette", "Palette", &["Cyber Neon", "Gothic Chrome", "Acid Psychedelic", "Molten Solar", "Abyssal Biolume", "Ultraviolet Void"], 0),
             ],
         ),
+        video(
+            "rutt_etra",
+            "Rutt-Etra Scan Processor",
+            STYLIZE,
+            vec![
+                fs("elevation_px", "Elevation", 24.0, (0.0, 64.0), (0.0, 64.0), "px", 1),
+                fs("scanline_spacing", "Scanline Spacing", 4.0, (2.0, 16.0), (2.0, 16.0), "px", 1),
+                fs("line_width", "Line Width", 1.0, (0.2, 2.0), (0.2, 2.0), "px", 2),
+                col("tint", "Phosphor Tint", [0.35, 0.95, 1.0, 1.0]),
+            ],
+        ),
+        video(
+            "lzx_colorize",
+            "LZX Thermal Colourizer",
+            COLOR_CORR,
+            vec![
+                ch("palette", "Palette", &["Thermal IR", "Acid Neon", "Vaporwave", "CRT Phosphor"], 0),
+                fs("phase", "Phase Shift", 0.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("mix", "Mix", 1.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+            ],
+        ),
+        video(
+            "lzx_plasma",
+            "LZX Video Oscillator / Plasma",
+            GENERATE,
+            vec![
+                fs("freq", "Frequency", 4.0, (1.0, 20.0), (1.0, 20.0), "", 2),
+                fs("rings", "Interference Rings", 0.5, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("speed", "Oscillator Speed", 1.0, (0.0, 10.0), (0.0, 5.0), "", 2),
+                ch("palette", "Palette", &["Thermal IR", "Acid Neon", "Vaporwave", "CRT Phosphor"], 1),
+            ],
+        ),
     ]
 }
 
@@ -1286,6 +1318,9 @@ pub(super) fn apply_badges(v: &mut [EffectDef]) {
                 | "live_luma_key"
                 | "frei0r_halftone"
                 | "sdf_fractal"
+                | "rutt_etra"
+                | "lzx_colorize"
+                | "lzx_plasma"
         ) || folder == "Lights & Glows";
         let yuv = matches!(id, "proc_amp" | "lumetri" | "video_limiter" | "black_white" | "alpha_adjust" | "luma_key" | "track_matte");
         let accel = match e.category.first().copied() {
@@ -1415,6 +1450,9 @@ mod tests {
             "live_luma_key",
             "frei0r_halftone",
             "sdf_fractal",
+            "rutt_etra",
+            "lzx_colorize",
+            "lzx_plasma",
         ];
         for d in effect_defs().iter().filter(|d| d.kind == EffectKind::Video && d.category.first() == Some(&"Video Effects")) {
             let f = d.category[1];

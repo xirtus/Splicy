@@ -46,7 +46,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             "control.learnStart",
             "Start MIDI / OSC Learn",
             &["VJ", "MIDI / OSC"],
-            r#"{"command":str,"params":obj?,"valueKey":str?,"min":n=0,"max":n=1,"curve":"linear"|"log"|"toggle"|"momentary"|"trigger"?,"invert":bool=false}"#,
+            r#"{"command":str,"params":obj?,"valueKey":str?,"min":n=0,"max":n=1,"curve":"linear"|"log"|"toggle"|"momentary"|"trigger"|"relativeEncoder"?,"invert":bool=false}"#,
             always,
             learn_start,
         ),
@@ -71,6 +71,8 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
         spec("control.startOsc", "Start OSC UDP Listener", &["VJ", "MIDI / OSC"], r#"{"port":n=7000}"#, always, start_osc),
         spec("control.stopOsc", "Stop OSC UDP Listener", &["VJ", "MIDI / OSC"], "{}", always, stop_osc),
         spec("control.pollOsc", "Poll Incoming OSC UDP Packets", &[], "{}", always, poll_osc),
+        spec("control.setOscOut", "Set OSC Out UDP Target", &["VJ", "MIDI / OSC"], r#"{"addr":str}"#, always, set_osc_out),
+        spec("control.sendOsc", "Send OSC 1.0 Float Packet", &["VJ", "MIDI / OSC"], r#"{"address":str,"value":n}"#, always, send_osc),
         query("control.exportMap", "Export MIDI / OSC Mapping Profile", "{}", export_map),
         spec("control.importMap", "Import MIDI / OSC Mapping Profile", &["VJ", "MIDI / OSC"], r#"{"mappings":[obj]}"#, always, import_map),
     ]
@@ -294,6 +296,7 @@ pub enum ControlCurve {
     Toggle,
     Momentary,
     Trigger,
+    RelativeEncoder,
 }
 
 impl ControlCurve {
@@ -303,6 +306,7 @@ impl ControlCurve {
             "toggle" => Self::Toggle,
             "momentary" => Self::Momentary,
             "trigger" => Self::Trigger,
+            "relative" | "relativeencoder" | "relative_encoder" | "encoder" => Self::RelativeEncoder,
             _ => Self::Linear,
         }
     }
@@ -350,7 +354,9 @@ pub struct ControlState {
     pub learning: Option<ControlTarget>,
     pub last_message: String,
     pub toggle_states: BTreeMap<String, bool>,
+    pub encoder_values: BTreeMap<String, f64>,
     pub osc_port: Option<u16>,
+    pub osc_out_target: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     osc_socket: Option<UdpSocket>,
 }
@@ -438,6 +444,23 @@ fn fire_mapping(s: &mut Session, m: &ControlMapping, norm_val: f64, pressed: boo
                 params[key] = json!(scaled);
             }
         }
+        ControlCurve::RelativeEncoder => {
+            let raw = (norm_val * 127.0).round() as i32;
+            let delta = if (1..=63).contains(&raw) {
+                raw as f64
+            } else if (65..=127).contains(&raw) {
+                (raw - 128) as f64
+            } else {
+                0.0
+            };
+            let signed = if t.invert { -delta } else { delta };
+            let cur = s.control.encoder_values.entry(m.id.clone()).or_insert(0.5);
+            *cur = (*cur + signed / 127.0).clamp(0.0, 1.0);
+            let scaled = t.min + *cur * (t.max - t.min);
+            if let Some(key) = &t.value_key {
+                params[key] = json!(scaled);
+            }
+        }
     }
 
     match s.execute(&t.command, params) {
@@ -455,6 +478,7 @@ fn inspect(s: &mut Session, _: &Value) -> Result<Value> {
         "learning": s.control.learning,
         "lastMessage": s.control.last_message,
         "oscPort": s.control.osc_port,
+        "oscOutTarget": s.control.osc_out_target,
     }))
 }
 
@@ -480,6 +504,7 @@ fn clear(s: &mut Session, _: &Value) -> Result<Value> {
     let n = s.control.mappings.len();
     s.control.mappings.clear();
     s.control.toggle_states.clear();
+    s.control.encoder_values.clear();
     Ok(json!({"cleared": n}))
 }
 
@@ -740,6 +765,50 @@ fn poll_osc(s: &mut Session, _: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"processed": processed}))
+}
+
+fn set_osc_out(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "control.setOscOut";
+    let addr = str_p(p, "addr").ok_or_else(|| bad(CMD, "need `addr` (\"host:port\" or \"\" to disable)"))?.trim();
+    if addr.is_empty() {
+        s.control.osc_out_target = None;
+    } else {
+        s.control.osc_out_target = Some(addr.to_string());
+    }
+    Ok(json!({"oscOutTarget": s.control.osc_out_target}))
+}
+
+fn send_osc(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "control.sendOsc";
+    let address = str_p(p, "address").ok_or_else(|| bad(CMD, "need `address`"))?;
+    if !address.starts_with('/') {
+        return Err(bad(CMD, "OSC `address` must start with '/'"));
+    }
+    let value = f64_p(p, "value").ok_or_else(|| bad(CMD, "need numeric `value`"))?;
+    let target = s
+        .control
+        .osc_out_target
+        .as_deref()
+        .ok_or_else(|| bad(CMD, "no OSC out target configured; call control.setOscOut first"))?
+        .to_string();
+    let pkt = OscMessage::encode_float(address, value as f32);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| bad(CMD, format!("bind UDP out: {e}")))?;
+        let sent = sock.send_to(&pkt, &target).map_err(|e| bad(CMD, format!("send OSC to {target}: {e}")))?;
+        Ok(json!({
+            "sent": true,
+            "target": target,
+            "address": address,
+            "value": value,
+            "bytes": sent,
+        }))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (pkt, target);
+        Err(bad(CMD, "UDP OSC out is not available on wasm32"))
+    }
 }
 
 fn export_map(s: &mut Session, _: &Value) -> Result<Value> {

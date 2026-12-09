@@ -37,7 +37,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             "vj.setMaster",
             "Set VJ Master Output",
             &["VJ"],
-            r#"{"opacity":n?,"blackout":bool?,"strobe":bool?,"freeze":bool?}"#,
+            r#"{"opacity":n?,"blackout":bool?,"strobe":bool?,"freeze":bool?,"performanceMode":bool?}"#,
             always,
             set_master,
         ),
@@ -131,6 +131,38 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             always,
             morph_fractal,
         ),
+        spec(
+            "vj.storeScene",
+            "Store VJ Scene Snapshot",
+            &["VJ", "Scenes"],
+            r#"{"slot":n,"name":str?}"#,
+            always,
+            store_scene,
+        ),
+        spec(
+            "vj.recallScene",
+            "Recall / Morph VJ Scene Snapshot",
+            &["VJ", "Scenes"],
+            r#"{"slot":n,"morph":n=1}"#,
+            always,
+            recall_scene,
+        ),
+        spec(
+            "vj.setLfo",
+            "Configure BPM-Synced VJ LFO",
+            &["VJ", "Modulation"],
+            r#"{"index":n=0,"enabled":bool?,"waveform":"sine"|"triangle"|"saw"|"square"|"sh"?,"rateBeats":n?,"amount":n?,"target":"crossfader"|"fractal_morph"|"fractal_fold"|"fractal_feedback"|"layer0_opacity"?}"#,
+            always,
+            set_lfo,
+        ),
+        spec(
+            "vj.tickLfo",
+            "Evaluate Active VJ LFOs",
+            &["VJ", "Modulation"],
+            r#"{"timeSec":n}"#,
+            always,
+            tick_lfo,
+        ),
     ]
 }
 
@@ -138,6 +170,7 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
 
 pub const DEFAULT_LAYERS: usize = 4;
 pub const DEFAULT_COLS: usize = 8;
+pub const DEFAULT_SCENES: usize = 8;
 
 /// Default keyboard trigger layout (4 rows × 8 cols, ArKaos GrandVJ / Resolume style).
 pub const DEFAULT_KEY_GRID: [[&str; 8]; 4] = [
@@ -446,6 +479,128 @@ impl Default for VjFractalState {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct VjLayerSnapshot {
+    pub opacity: f32,
+    pub active_col: Option<usize>,
+    pub chroma_similarity: f32,
+    pub luma_min: f32,
+}
+
+impl Default for VjLayerSnapshot {
+    fn default() -> Self {
+        Self { opacity: 1.0, active_col: None, chroma_similarity: 0.32, luma_min: 0.08 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VjSceneSnapshot {
+    pub name: String,
+    pub crossfader: f32,
+    pub master_opacity: f32,
+    pub layers: Vec<VjLayerSnapshot>,
+    pub fractal: VjFractalState,
+}
+
+impl Default for VjSceneSnapshot {
+    fn default() -> Self {
+        Self {
+            name: "Scene".into(),
+            crossfader: 0.5,
+            master_opacity: 1.0,
+            layers: Vec::new(),
+            fractal: VjFractalState::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VjLfo {
+    pub enabled: bool,
+    /// Waveform shape: `"sine" | "triangle" | "saw" | "square" | "sh"`.
+    pub waveform: String,
+    /// Period in beats (BPM-synced).
+    pub rate_beats: f32,
+    /// Bipolar modulation depth in `-1.0..=1.0`.
+    pub amount: f32,
+    /// Target parameter: `"crossfader" | "fractal_morph" | "fractal_fold" | "fractal_feedback" | "layer0_opacity"`.
+    pub target: String,
+}
+
+impl Default for VjLfo {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            waveform: "sine".into(),
+            rate_beats: 4.0,
+            amount: 0.5,
+            target: "crossfader".into(),
+        }
+    }
+}
+
+impl VjLfo {
+    /// Evaluate BPM-synced LFO value at `time_sec` (scaled by `amount`, in `-1.0..=1.0`).
+    pub fn evaluate(&self, time_sec: f64, bpm: f64) -> f32 {
+        if !self.enabled {
+            return 0.0;
+        }
+        let beats_per_sec = bpm.clamp(20.0, 300.0) / 60.0;
+        let period_beats = (self.rate_beats as f64).max(0.0625);
+        let cycles = (time_sec * beats_per_sec) / period_beats;
+        let phase = cycles.rem_euclid(1.0);
+        let raw = match self.waveform.to_ascii_lowercase().as_str() {
+            "triangle" | "tri" => {
+                if phase < 0.25 {
+                    phase * 4.0
+                } else if phase < 0.75 {
+                    2.0 - phase * 4.0
+                } else {
+                    phase * 4.0 - 4.0
+                }
+            }
+            "saw" | "sawtooth" => 2.0 * phase - 1.0,
+            "square" | "sq" => {
+                if phase < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            "sh" | "sample_hold" | "samplehold" => {
+                let step = cycles.floor() as i64 as u64;
+                let mut h = step.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                h ^= h >> 31;
+                ((h >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0
+            }
+            _ => (phase * std::f64::consts::TAU).sin(),
+        };
+        (raw as f32) * self.amount.clamp(-1.0, 1.0)
+    }
+}
+
+fn default_scenes() -> Vec<Option<VjSceneSnapshot>> {
+    vec![None; DEFAULT_SCENES]
+}
+
+fn default_scene_morph_sec() -> f32 {
+    1.0
+}
+
+fn default_lfos() -> Vec<VjLfo> {
+    vec![
+        VjLfo { target: "crossfader".into(), ..VjLfo::default() },
+        VjLfo { target: "fractal_morph".into(), ..VjLfo::default() },
+        VjLfo { target: "fractal_fold".into(), ..VjLfo::default() },
+        VjLfo { target: "fractal_feedback".into(), ..VjLfo::default() },
+    ]
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct VjDeck {
     pub bpm: f64,
     pub crossfader: f32,
@@ -458,6 +613,16 @@ pub struct VjDeck {
     pub master_fx: Vec<VjEffectSlot>,
     #[serde(default)]
     pub fractal: VjFractalState,
+    #[serde(default = "default_scenes")]
+    pub scenes: Vec<Option<VjSceneSnapshot>>,
+    #[serde(default)]
+    pub active_scene: Option<usize>,
+    #[serde(default = "default_scene_morph_sec")]
+    pub scene_morph_sec: f32,
+    #[serde(default)]
+    pub performance_mode: bool,
+    #[serde(default = "default_lfos")]
+    pub lfos: Vec<VjLfo>,
     #[serde(skip)]
     pub tap_history_ms: Vec<f64>,
 }
@@ -479,6 +644,11 @@ impl Default for VjDeck {
             layers,
             master_fx: Vec::new(),
             fractal: VjFractalState::default(),
+            scenes: default_scenes(),
+            active_scene: None,
+            scene_morph_sec: default_scene_morph_sec(),
+            performance_mode: false,
+            lfos: default_lfos(),
             tap_history_ms: Vec::new(),
         }
     }
@@ -657,11 +827,15 @@ fn set_master(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(fr) = bool_p(p, "freeze") {
         s.vj.freeze = fr;
     }
+    if let Some(pm) = bool_p(p, "performanceMode") {
+        s.vj.performance_mode = pm;
+    }
     Ok(json!({
         "opacity": s.vj.master_opacity,
         "blackout": s.vj.blackout,
         "strobe": s.vj.strobe,
         "freeze": s.vj.freeze,
+        "performanceMode": s.vj.performance_mode,
     }))
 }
 
@@ -1034,4 +1208,172 @@ fn morph_fractal(s: &mut Session, p: &Value) -> Result<Value> {
     s.vj.fractal.world_b = world.to_string();
     s.vj.fractal.morph = (morph as f32).clamp(0.0, 1.0);
     Ok(json!({"fractal": s.vj.fractal}))
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn store_scene(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "vj.storeScene";
+    let slot = u64_p(p, "slot").ok_or_else(|| bad(CMD, "need `slot` in 0..7"))? as usize;
+    if slot >= DEFAULT_SCENES {
+        return Err(bad(CMD, format!("invalid scene slot {slot} (must be 0..7)")));
+    }
+    if s.vj.scenes.len() < DEFAULT_SCENES {
+        s.vj.scenes.resize(DEFAULT_SCENES, None);
+    }
+    let name = str_p(p, "name")
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Scene {}", slot + 1));
+    let snap = VjSceneSnapshot {
+        name,
+        crossfader: s.vj.crossfader,
+        master_opacity: s.vj.master_opacity,
+        layers: s
+            .vj
+            .layers
+            .iter()
+            .map(|l| VjLayerSnapshot {
+                opacity: l.opacity,
+                active_col: l.active_col,
+                chroma_similarity: l.chroma_key.similarity,
+                luma_min: l.luma_key.min_luma,
+            })
+            .collect(),
+        fractal: s.vj.fractal.clone(),
+    };
+    s.vj.scenes[slot] = Some(snap.clone());
+    s.vj.active_scene = Some(slot);
+    Ok(json!({"slot": slot, "scene": snap}))
+}
+
+fn recall_scene(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "vj.recallScene";
+    let slot = u64_p(p, "slot").ok_or_else(|| bad(CMD, "need `slot` in 0..7"))? as usize;
+    if slot >= DEFAULT_SCENES {
+        return Err(bad(CMD, format!("invalid scene slot {slot} (must be 0..7)")));
+    }
+    let morph = f64_p(p, "morph").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+    let snap = s
+        .vj
+        .scenes
+        .get(slot)
+        .and_then(|o| o.clone())
+        .ok_or_else(|| bad(CMD, format!("scene slot {slot} is empty")))?;
+
+    s.vj.crossfader = lerp_f32(s.vj.crossfader, snap.crossfader, morph).clamp(0.0, 1.0);
+    s.vj.master_opacity = lerp_f32(s.vj.master_opacity, snap.master_opacity, morph).clamp(0.0, 1.0);
+
+    for (layer, ls) in s.vj.layers.iter_mut().zip(snap.layers.iter()) {
+        layer.opacity = lerp_f32(layer.opacity, ls.opacity, morph).clamp(0.0, 1.0);
+        layer.chroma_key.similarity = lerp_f32(layer.chroma_key.similarity, ls.chroma_similarity, morph).clamp(0.0, 1.0);
+        layer.luma_key.min_luma = lerp_f32(layer.luma_key.min_luma, ls.luma_min, morph).clamp(0.0, 1.0);
+        if morph >= 0.5 {
+            layer.active_col = ls.active_col;
+        }
+    }
+
+    let f = &mut s.vj.fractal;
+    let sf = &snap.fractal;
+    f.morph = lerp_f32(f.morph, sf.morph, morph).clamp(0.0, 1.0);
+    f.fold_scale = lerp_f32(f.fold_scale, sf.fold_scale, morph).clamp(1.0, 4.0);
+    f.camera_speed = lerp_f32(f.camera_speed, sf.camera_speed, morph).clamp(0.0, 10.0);
+    f.orbit_shift = lerp_f32(f.orbit_shift, sf.orbit_shift, morph).clamp(0.0, 1.0);
+    f.feedback_amount = lerp_f32(f.feedback_amount, sf.feedback_amount, morph).clamp(0.0, 0.95);
+    f.feedback_zoom = lerp_f32(f.feedback_zoom, sf.feedback_zoom, morph).clamp(0.8, 1.25);
+    f.feedback_rot = lerp_f32(f.feedback_rot, sf.feedback_rot, morph).clamp(-1.0, 1.0);
+    if morph >= 0.5 {
+        f.enabled = sf.enabled;
+        f.world_a = sf.world_a.clone();
+        f.world_b = sf.world_b.clone();
+        f.palette_id = sf.palette_id;
+        f.prompt = sf.prompt.clone();
+    }
+
+    s.vj.active_scene = Some(slot);
+    Ok(json!({
+        "slot": slot,
+        "name": snap.name,
+        "morph": morph,
+        "activeScene": s.vj.active_scene,
+    }))
+}
+
+fn set_lfo(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "vj.setLfo";
+    let idx = u64_p(p, "index").unwrap_or(0) as usize;
+    if idx >= 16 {
+        return Err(bad(CMD, format!("invalid LFO index {idx} (must be 0..15)")));
+    }
+    if s.vj.lfos.len() <= idx {
+        s.vj.lfos.resize_with(idx + 1, VjLfo::default);
+    }
+    let lfo = &mut s.vj.lfos[idx];
+    if let Some(en) = bool_p(p, "enabled") {
+        lfo.enabled = en;
+    }
+    if let Some(wf) = str_p(p, "waveform") {
+        let norm = match wf.to_ascii_lowercase().as_str() {
+            "sine" | "sin" => "sine",
+            "triangle" | "tri" => "triangle",
+            "saw" | "sawtooth" => "saw",
+            "square" | "sq" => "square",
+            "sh" | "sample_hold" | "samplehold" => "sh",
+            _ => return Err(bad(CMD, format!("unknown LFO waveform `{wf}` (use sine|triangle|saw|square|sh)"))),
+        };
+        lfo.waveform = norm.to_string();
+    }
+    if let Some(rb) = f64_p(p, "rateBeats") {
+        lfo.rate_beats = (rb as f32).clamp(0.0625, 64.0);
+    }
+    if let Some(amt) = f64_p(p, "amount") {
+        lfo.amount = (amt as f32).clamp(-1.0, 1.0);
+    }
+    if let Some(tgt) = str_p(p, "target") {
+        let norm = match tgt.to_ascii_lowercase().as_str() {
+            "crossfader" => "crossfader",
+            "fractal_morph" => "fractal_morph",
+            "fractal_fold" => "fractal_fold",
+            "fractal_feedback" => "fractal_feedback",
+            "layer0_opacity" => "layer0_opacity",
+            _ => {
+                return Err(bad(
+                    CMD,
+                    format!("unknown LFO target `{tgt}` (use crossfader|fractal_morph|fractal_fold|fractal_feedback|layer0_opacity)"),
+                ));
+            }
+        };
+        lfo.target = norm.to_string();
+    }
+    Ok(json!({"index": idx, "lfo": lfo}))
+}
+
+fn tick_lfo(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "vj.tickLfo";
+    let time_sec = f64_p(p, "timeSec").ok_or_else(|| bad(CMD, "need `timeSec`"))?;
+    let bpm = s.vj.bpm;
+    let lfos = s.vj.lfos.clone();
+    let mut applied = Vec::new();
+    for (idx, lfo) in lfos.iter().enumerate() {
+        if !lfo.enabled {
+            continue;
+        }
+        let val = lfo.evaluate(time_sec, bpm);
+        let unipolar = (0.5 + 0.5 * val).clamp(0.0, 1.0);
+        match lfo.target.as_str() {
+            "crossfader" => s.vj.crossfader = unipolar,
+            "fractal_morph" => s.vj.fractal.morph = unipolar,
+            "fractal_fold" => s.vj.fractal.fold_scale = (2.5 + 1.5 * val).clamp(1.0, 4.0),
+            "fractal_feedback" => s.vj.fractal.feedback_amount = (0.475 + 0.475 * val).clamp(0.0, 0.95),
+            "layer0_opacity" => {
+                if let Some(l0) = s.vj.layers.first_mut() {
+                    l0.opacity = unipolar;
+                }
+            }
+            _ => continue,
+        }
+        applied.push(json!({"index": idx, "target": lfo.target, "value": val}));
+    }
+    Ok(json!({"timeSec": time_sec, "applied": applied}))
 }

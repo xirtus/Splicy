@@ -208,5 +208,42 @@ fn universal_midi_and_osc_mapping_learn_presets_and_udp_roundtrip() {
     let polled = s.execute("control.pollOsc", json!({})).unwrap();
     assert_eq!(polled["processed"], 1);
     assert!((s.vj.crossfader - 0.25).abs() < 0.01);
+
+    // 5. vbash-style OSC Out -> OSC In UDP loopback
+    s.execute("control.setOscOut", json!({"addr": format!("127.0.0.1:{port}")})).unwrap();
+    s.execute("control.sendOsc", json!({"address": "/composition/crossfader/phase", "value": 0.75})).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    s.execute("control.pollOsc", json!({})).unwrap();
+    assert!((s.vj.crossfader - 0.75).abs() < 0.01);
     s.execute("control.stopOsc", json!({})).unwrap();
+
+    // 6. Relative MIDI Encoder (2's-complement endless rotary knob)
+    s.execute(
+        "control.bind",
+        json!({
+            "source": {"kind": "midiCc", "channel": null, "cc": 16},
+            "target": {"command": "vj.setCrossfader", "params": {}, "valueKey": "value", "min": 0.0, "max": 1.0, "curve": "relativeEncoder", "invert": false}
+        }),
+    )
+    .unwrap();
+    let xf_before = s.vj.crossfader;
+    s.execute("control.midiBytes", json!({"bytes": [0xB0, 16, 4]})).unwrap(); // +4 ticks
+    assert_ne!(s.vj.crossfader, xf_before);
+
+    // 7. 8 Morphing VJ Scenes + BPM-Synced LFO + Performance Mode + linear Rutt-Etra/LZX effects
+    s.execute("vj.setCrossfader", json!({"value": 0.0})).unwrap();
+    s.execute("vj.storeScene", json!({"slot": 0, "name": "Intro"})).unwrap();
+    s.execute("vj.setCrossfader", json!({"value": 1.0})).unwrap();
+    s.execute("vj.recallScene", json!({"slot": 0, "morph": 0.5})).unwrap();
+    assert!((s.vj.crossfader - 0.5).abs() < 0.02, "50% scene morph should land halfway");
+
+    s.execute("vj.setLfo", json!({"index": 0, "enabled": true, "waveform": "sine", "rateBeats": 4.0, "amount": 0.5, "target": "fractal_morph"})).unwrap();
+    s.execute("vj.tickLfo", json!({"timeSec": 0.5})).unwrap();
+    s.execute("vj.setMaster", json!({"performanceMode": true})).unwrap();
+    assert!(s.vj.performance_mode);
+
+    let first_v = s.active_sequence().unwrap().video_tracks[0].items[0].id;
+    for id in ["rutt_etra", "lzx_colorize", "lzx_plasma"] {
+        s.execute("effects.apply", json!({"clips": [first_v.0], "effect": id})).unwrap();
+    }
 }

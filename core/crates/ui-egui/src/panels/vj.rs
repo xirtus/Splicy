@@ -17,6 +17,8 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
     ui.painter().rect_filled(rect, 0.0, t.panel_bg);
     let mut actions: Vec<(String, Value)> = Vec::new();
     let deck = app.session.vj.clone();
+    let mut scene_morph = deck.scene_morph_sec.clamp(0.0, 1.0);
+    let mut scene_morph_changed = false;
     let osc_port = app.session.control.osc_port;
     let is_learning = app.session.control.learning.is_some();
     let map_count = app.session.control.mappings.len();
@@ -54,6 +56,46 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
             let freeze_lbl = if deck.freeze { "FREEZE [ON]" } else { "Freeze" };
             if ui.selectable_label(deck.freeze, freeze_lbl).clicked() {
                 actions.push(("vj.setMaster".into(), json!({"freeze": !deck.freeze})));
+            }
+        });
+
+        ui.add_space(6.0);
+
+        // ---- Scenes (1–8) + Perf Mode bar
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Scenes:").font(Tokens::semibold(11.5)).color(t.accent));
+            for slot in 0..8usize {
+                let has_snap = deck.scenes.get(slot).and_then(|s| s.as_ref()).is_some();
+                let is_active = deck.active_scene == Some(slot);
+                let lbl = if has_snap { format!("{}*", slot + 1) } else { format!("{}", slot + 1) };
+                let resp = ui
+                    .selectable_label(is_active, lbl)
+                    .on_hover_text(if has_snap {
+                        "Click to recall/morph scene; right-click to overwrite"
+                    } else {
+                        "Empty scene slot; right-click or click Store to capture"
+                    });
+                if resp.clicked() && has_snap {
+                    actions.push(("vj.recallScene".into(), json!({"slot": slot, "morph": scene_morph})));
+                } else if resp.secondary_clicked() {
+                    actions.push(("vj.storeScene".into(), json!({"slot": slot})));
+                }
+            }
+            if ui.small_button("Store").on_hover_text("Store current deck into active/next scene slot").clicked() {
+                let target_slot = deck
+                    .active_scene
+                    .or_else(|| deck.scenes.iter().position(|s| s.is_none()))
+                    .unwrap_or(0);
+                actions.push(("vj.storeScene".into(), json!({"slot": target_slot})));
+            }
+            ui.separator();
+            if ui.add_sized([90.0, 16.0], egui::Slider::new(&mut scene_morph, 0.0..=1.0).text("Morph")).changed() {
+                scene_morph_changed = true;
+            }
+            ui.separator();
+            let perf_lbl = if deck.performance_mode { "PERF MODE [ON]" } else { "Perf Mode" };
+            if ui.selectable_label(deck.performance_mode, perf_lbl).clicked() {
+                actions.push(("vj.setMaster".into(), json!({"performanceMode": !deck.performance_mode})));
             }
         });
 
@@ -298,6 +340,9 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
         });
     });
 
+    if scene_morph_changed {
+        app.session.vj.scene_morph_sec = scene_morph;
+    }
     for (cmd, p) in actions {
         if let Err(e) = app.session.execute(&cmd, p) {
             app.ui.status = e.to_string();

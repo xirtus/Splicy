@@ -11,6 +11,10 @@
 //   op 6: Pixelate / Mosaic
 //   op 7: Strobe Flash / Invert
 //   op 8: Neon Edge Glow (3x3 Sobel)
+//   op 9: Rutt-Etra Scan Processor (3D CRT luma heightfield scanlines)
+//   op 10: LZX Thermal / Gradient Colourizer (4 analog palettes + phase + mix)
+//   op 11: Luma UV Displacement Mixer (src_b luma displaces src_a sampling)
+//   op 12: LZX Video-Rate Plasma / Wave Oscillator (oscillators & interference rings)
 
 struct Params {
     width: u32,
@@ -40,6 +44,87 @@ fn idx_of(x: i32, y: i32) -> u32 {
 
 fn sample_a(x: i32, y: i32) -> vec4<f32> {
     return src_a[idx_of(x, y)];
+}
+
+fn sample_a_bilinear(fx: f32, fy: f32) -> vec4<f32> {
+    let x0 = i32(floor(fx));
+    let y0 = i32(floor(fy));
+    let tx = fx - f32(x0);
+    let ty = fy - f32(y0);
+    let c00 = sample_a(x0, y0);
+    let c10 = sample_a(x0 + 1, y0);
+    let c01 = sample_a(x0, y0 + 1);
+    let c11 = sample_a(x0 + 1, y0 + 1);
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+fn ramp5(
+    t: f32,
+    c0: vec3<f32>,
+    c1: vec3<f32>,
+    c2: vec3<f32>,
+    c3: vec3<f32>,
+    c4: vec3<f32>,
+) -> vec3<f32> {
+    let s = clamp(t, 0.0, 1.0) * 4.0;
+    if (s < 1.0) {
+        return mix(c0, c1, s);
+    } else if (s < 2.0) {
+        return mix(c1, c2, s - 1.0);
+    } else if (s < 3.0) {
+        return mix(c2, c3, s - 2.0);
+    }
+    return mix(c3, c4, s - 3.0);
+}
+
+fn lzx_palette(t_in: f32, palette: u32) -> vec3<f32> {
+    let t = t_in - floor(t_in);
+    switch palette {
+        // 1: Acid Neon
+        case 1u: {
+            return ramp5(
+                t,
+                vec3<f32>(0.06, 0.0, 0.16),
+                vec3<f32>(0.0, 0.35, 1.0),
+                vec3<f32>(0.0, 1.0, 0.85),
+                vec3<f32>(0.65, 1.0, 0.0),
+                vec3<f32>(1.0, 0.05, 0.75),
+            );
+        }
+        // 2: Vaporwave
+        case 2u: {
+            return ramp5(
+                t,
+                vec3<f32>(0.06, 0.04, 0.22),
+                vec3<f32>(0.48, 0.12, 0.68),
+                vec3<f32>(1.0, 0.24, 0.64),
+                vec3<f32>(1.0, 0.68, 0.45),
+                vec3<f32>(0.45, 0.96, 1.0),
+            );
+        }
+        // 3: CRT Phosphor Green/Amber
+        case 3u: {
+            return ramp5(
+                t,
+                vec3<f32>(0.01, 0.04, 0.02),
+                vec3<f32>(0.04, 0.48, 0.18),
+                vec3<f32>(0.25, 0.95, 0.42),
+                vec3<f32>(1.0, 0.72, 0.12),
+                vec3<f32>(1.0, 0.96, 0.75),
+            );
+        }
+        // 0 (default): Thermal IR
+        default: {
+            return ramp5(
+                t,
+                vec3<f32>(0.04, 0.0, 0.18),
+                vec3<f32>(0.55, 0.0, 0.55),
+                vec3<f32>(0.95, 0.15, 0.05),
+                vec3<f32>(1.0, 0.78, 0.05),
+                vec3<f32>(1.0, 1.0, 0.95),
+            );
+        }
+    }
 }
 
 fn luma709(rgb: vec3<f32>) -> f32 {
@@ -202,6 +287,74 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let edge = smoothstep_f(u.p0, u.p0 + 0.15, mag);
             let glow = vec3<f32>(u.c0, u.c1, u.c2) * edge;
             dst[out_idx] = vec4<f32>(clamp(px.rgb + glow * u.p1, vec3<f32>(0.0), vec3<f32>(1.0)), px.a);
+        }
+
+        // op 9: Rutt-Etra Scan Processor (p0 = elevation_px, p1 = scanline_spacing, p2 = line_width, c0..c2 = phosphor_tint)
+        case 9u: {
+            let elev = clamp(u.p0, 0.0, 64.0);
+            let spacing = clamp(u.p1, 2.0, 16.0);
+            let lw = clamp(u.p2, 0.2, 2.0);
+            let tint = vec3<f32>(u.c0, u.c1, u.c2);
+            let margin = lw * 2.5 + 1.0;
+            let k_min = max(0, i32(floor((f32(iy) - margin) / spacing)));
+            let k_max_img = i32(floor(f32(u.height - 1u) / spacing));
+            let k_max = min(k_max_img, i32(ceil((f32(iy) + elev + margin) / spacing)));
+            var acc = vec3<f32>(0.0);
+            for (var k: i32 = k_min; k <= k_max; k = k + 1) {
+                let src_y_f = f32(k) * spacing;
+                let src_y = i32(round(src_y_f));
+                let s = sample_a(ix, src_y);
+                let y_luma = clamp(luma709(s.rgb), 0.0, 1.0);
+                let disp_y = src_y_f - y_luma * elev;
+                let dist = abs(f32(iy) - disp_y);
+                let core = 1.0 - smoothstep_f(lw * 0.5, lw * 1.15 + 0.5, dist);
+                let halo = exp(-dist * dist / max(lw * lw * 2.5, 0.25)) * 0.35;
+                let intensity = core + halo;
+                let base_col = (mix(s.rgb, vec3<f32>(y_luma), 0.35) + vec3<f32>(0.08)) * tint;
+                acc = acc + base_col * (0.35 + 0.85 * y_luma) * intensity;
+            }
+            dst[out_idx] = vec4<f32>(clamp(acc, vec3<f32>(0.0), vec3<f32>(1.0)), px.a);
+        }
+
+        // op 10: LZX Thermal / Gradient Colourizer (mode = palette 0..3, p0 = phase_shift, p1 = mix)
+        case 10u: {
+            let y = clamp(luma709(px.rgb), 0.0, 1.0);
+            let col = lzx_palette(y + u.p0, u.mode);
+            let m = clamp(u.p1, 0.0, 1.0);
+            dst[out_idx] = vec4<f32>(mix(px.rgb, col, m), px.a);
+        }
+
+        // op 11: Luma UV Displacement Mixer (p0 = amount_x_px, p1 = amount_y_px; src_b luma displaces src_a)
+        case 11u: {
+            let mod_px = src_b[out_idx];
+            let disp = (luma709(mod_px.rgb) - 0.5) * 2.0;
+            let sx = f32(ix) + disp * u.p0;
+            let sy = f32(iy) + disp * u.p1;
+            dst[out_idx] = sample_a_bilinear(sx, sy);
+        }
+
+        // op 12: LZX Video-Rate Plasma / Wave Oscillator (p0 = time_sec, p1 = freq, p2 = rings, mode = palette)
+        case 12u: {
+            let w_f = max(f32(u.width), 1.0);
+            let h_f = max(f32(u.height), 1.0);
+            let nx = (f32(gid.x) + 0.5) / w_f * 2.0 - 1.0;
+            let ny = (f32(gid.y) + 0.5) / h_f * 2.0 - 1.0;
+            let ax = nx * (w_f / h_f);
+            let freq = clamp(u.p1, 1.0, 20.0);
+            let t = u.p0;
+            let rings_amt = clamp(u.p2, 0.0, 1.0);
+            let w1 = sin(ax * freq * 3.14159265 + t * 1.7);
+            let w2 = sin(ny * freq * 3.14159265 - t * 1.3);
+            let w3 = sin((ax + ny) * freq * 2.2 + t * 1.1);
+            let plasma = (w1 + w2 + w3) / 3.0;
+            let c1 = vec2<f32>(sin(t * 0.7) * 0.35, cos(t * 0.5) * 0.35);
+            let c2 = vec2<f32>(-sin(t * 0.6) * 0.35, sin(t * 0.8) * 0.35);
+            let r1 = length(vec2<f32>(ax, ny) - c1);
+            let r2 = length(vec2<f32>(ax, ny) - c2);
+            let ring_wave = 0.5 * (sin(r1 * freq * 6.2831853 - t * 2.5) + sin(r2 * freq * 6.2831853 + t * 2.1));
+            let v = mix(plasma, ring_wave, rings_amt) * 0.5 + 0.5;
+            let col = lzx_palette(v, u.mode);
+            dst[out_idx] = vec4<f32>(col, 1.0);
         }
 
         default: {

@@ -88,6 +88,14 @@ pub enum GpuOp {
     Pixelate { block_size: u32 },
     Strobe { intensity: f32, invert: bool },
     EdgeGlow { threshold: f32, glow_color: [f32; 3], mix: f32 },
+    /// Classic 1970s Rutt-Etra 3D CRT luma-displaced scanline heightfield.
+    RuttEtra { elevation_px: f32, scanline_spacing: f32, line_width: f32, tint: [f32; 3] },
+    /// LZX analog luminance-to-palette thermal / gradient colourizer.
+    ThermalColorize { palette: u32, phase: f32, mix: f32 },
+    /// Luma UV displacement mixer: `src_b` luminance `(luma - 0.5) * 2.0` displaces `src_a`.
+    LumaDisplace { amount_x_px: f32, amount_y_px: f32 },
+    /// LZX video-rate plasma & concentric interference ring oscillator.
+    VideoPlasma { time_sec: f32, freq: f32, rings: f32, palette: u32 },
 }
 
 impl GpuOp {
@@ -113,6 +121,18 @@ impl GpuOp {
             Self::Strobe { intensity, invert } => (7, u32::from(invert), intensity, 0.0, 0.0, 0.0, [0.0; 4]),
             Self::EdgeGlow { threshold, glow_color, mix } => {
                 (8, 0, threshold, mix, 0.0, 0.0, [glow_color[0], glow_color[1], glow_color[2], 1.0])
+            }
+            Self::RuttEtra { elevation_px, scanline_spacing, line_width, tint } => {
+                (9, 0, elevation_px, scanline_spacing, line_width, 0.0, [tint[0], tint[1], tint[2], 1.0])
+            }
+            Self::ThermalColorize { palette, phase, mix } => {
+                (10, palette, phase, mix, 0.0, 0.0, [0.0; 4])
+            }
+            Self::LumaDisplace { amount_x_px, amount_y_px } => {
+                (11, 0, amount_x_px, amount_y_px, 0.0, 0.0, [0.0; 4])
+            }
+            Self::VideoPlasma { time_sec, freq, rings, palette } => {
+                (12, palette, time_sec, freq, rings, 0.0, [0.0; 4])
             }
         }
     }
@@ -400,6 +420,180 @@ fn run_cpu_fallback(src_a: &Image, src_b: Option<&Image>, op: GpuOp) -> Image {
             out
         }
         GpuOp::EdgeGlow { threshold, glow_color, mix } => vj_fx::apply_edge_glow(src_a, threshold, glow_color, mix),
+        GpuOp::RuttEtra { elevation_px, scanline_spacing, line_width, tint } => {
+            if src_a.w == 0 || src_a.h == 0 {
+                return src_a.clone();
+            }
+            let (w, h) = (src_a.w, src_a.h);
+            let elev = elevation_px.clamp(0.0, 64.0);
+            let spacing = scanline_spacing.clamp(2.0, 16.0);
+            let lw = line_width.clamp(0.2, 2.0);
+            let margin = lw * 2.5 + 1.0;
+            let k_max_img = ((h - 1) as f32 / spacing).floor() as i32;
+            let mut out = Image::new(w, h);
+            for iy in 0..h {
+                let fy = iy as f32;
+                let k_min = (((fy - margin) / spacing).floor() as i32).max(0);
+                let k_max = (((fy + elev + margin) / spacing).ceil() as i32).min(k_max_img);
+                for ix in 0..w {
+                    let mut acc = [0.0f32; 3];
+                    for k in k_min..=k_max {
+                        let src_y_f = k as f32 * spacing;
+                        let src_y = (src_y_f.round() as i32).clamp(0, h as i32 - 1) as usize;
+                        let si = (src_y * w + ix) * 4;
+                        let sr = src_a.px[si];
+                        let sg = src_a.px[si + 1];
+                        let sb = src_a.px[si + 2];
+                        let y_luma = (0.2126 * sr + 0.7152 * sg + 0.0722 * sb).clamp(0.0, 1.0);
+                        let disp_y = src_y_f - y_luma * elev;
+                        let dist = (fy - disp_y).abs();
+                        let core = 1.0 - smoothstep_cpu(lw * 0.5, lw * 1.15 + 0.5, dist);
+                        let halo = (-(dist * dist) / (lw * lw * 2.5).max(0.25)).exp() * 0.35;
+                        let intensity = core + halo;
+                        let scale = (0.35 + 0.85 * y_luma) * intensity;
+                        let s_rgb = [sr, sg, sb];
+                        for c in 0..3 {
+                            let base_c = (s_rgb[c] * 0.65 + y_luma * 0.35 + 0.08) * tint[c];
+                            acc[c] += base_c * scale;
+                        }
+                    }
+                    let oi = (iy * w + ix) * 4;
+                    out.px[oi] = acc[0].clamp(0.0, 1.0);
+                    out.px[oi + 1] = acc[1].clamp(0.0, 1.0);
+                    out.px[oi + 2] = acc[2].clamp(0.0, 1.0);
+                    out.px[oi + 3] = src_a.px[oi + 3];
+                }
+            }
+            out
+        }
+        GpuOp::ThermalColorize { palette, phase, mix } => {
+            let mut out = src_a.clone();
+            let m = mix.clamp(0.0, 1.0);
+            for px in out.px.chunks_exact_mut(4) {
+                let y = (0.2126 * px[0] + 0.7152 * px[1] + 0.0722 * px[2]).clamp(0.0, 1.0);
+                let col = lzx_palette_cpu(y + phase, palette);
+                for c in 0..3 {
+                    px[c] = px[c] * (1.0 - m) + col[c] * m;
+                }
+            }
+            out
+        }
+        GpuOp::LumaDisplace { amount_x_px, amount_y_px } => {
+            if src_a.w == 0 || src_a.h == 0 {
+                return src_a.clone();
+            }
+            let (w, h) = (src_a.w, src_a.h);
+            let mod_img = match src_b {
+                Some(b) if b.w == w && b.h == h => b,
+                _ => src_a,
+            };
+            let mut out = Image::new(w, h);
+            for iy in 0..h {
+                for ix in 0..w {
+                    let oi = (iy * w + ix) * 4;
+                    let mr = mod_img.px[oi];
+                    let mg = mod_img.px[oi + 1];
+                    let mb = mod_img.px[oi + 2];
+                    let disp = ((0.2126 * mr + 0.7152 * mg + 0.0722 * mb) - 0.5) * 2.0;
+                    let sx = ix as f32 + disp * amount_x_px;
+                    let sy = iy as f32 + disp * amount_y_px;
+                    let p = sample_bilinear_cpu(src_a, sx, sy);
+                    out.px[oi..oi + 4].copy_from_slice(&p);
+                }
+            }
+            out
+        }
+        GpuOp::VideoPlasma { time_sec, freq, rings, palette } => {
+            if src_a.w == 0 || src_a.h == 0 {
+                return src_a.clone();
+            }
+            let (w, h) = (src_a.w, src_a.h);
+            let w_f = (w as f32).max(1.0);
+            let h_f = (h as f32).max(1.0);
+            let aspect = w_f / h_f;
+            let f_clamped = freq.clamp(1.0, 20.0);
+            let rings_amt = rings.clamp(0.0, 1.0);
+            let c1 = [(time_sec * 0.7).sin() * 0.35, (time_sec * 0.5).cos() * 0.35];
+            let c2 = [-(time_sec * 0.6).sin() * 0.35, (time_sec * 0.8).sin() * 0.35];
+            let mut out = Image::new(w, h);
+            for iy in 0..h {
+                let ny = (iy as f32 + 0.5) / h_f * 2.0 - 1.0;
+                for ix in 0..w {
+                    let nx = (ix as f32 + 0.5) / w_f * 2.0 - 1.0;
+                    let ax = nx * aspect;
+                    let w1 = (ax * f_clamped * std::f32::consts::PI + time_sec * 1.7).sin();
+                    let w2 = (ny * f_clamped * std::f32::consts::PI - time_sec * 1.3).sin();
+                    let w3 = ((ax + ny) * f_clamped * 2.2 + time_sec * 1.1).sin();
+                    let plasma = (w1 + w2 + w3) / 3.0;
+                    let r1 = ((ax - c1[0]).powi(2) + (ny - c1[1]).powi(2)).sqrt();
+                    let r2 = ((ax - c2[0]).powi(2) + (ny - c2[1]).powi(2)).sqrt();
+                    let ring_wave = 0.5
+                        * ((r1 * f_clamped * std::f32::consts::TAU - time_sec * 2.5).sin()
+                            + (r2 * f_clamped * std::f32::consts::TAU + time_sec * 2.1).sin());
+                    let v = (plasma * (1.0 - rings_amt) + ring_wave * rings_amt) * 0.5 + 0.5;
+                    let col = lzx_palette_cpu(v, palette);
+                    let oi = (iy * w + ix) * 4;
+                    out.px[oi] = col[0];
+                    out.px[oi + 1] = col[1];
+                    out.px[oi + 2] = col[2];
+                    out.px[oi + 3] = 1.0;
+                }
+            }
+            out
+        }
+    }
+}
+
+#[inline]
+fn sample_clamped_cpu(img: &Image, x: i32, y: i32) -> [f32; 4] {
+    let cx = x.clamp(0, img.w as i32 - 1) as usize;
+    let cy = y.clamp(0, img.h as i32 - 1) as usize;
+    let i = (cy * img.w + cx) * 4;
+    [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
+}
+
+#[inline]
+fn sample_bilinear_cpu(img: &Image, fx: f32, fy: f32) -> [f32; 4] {
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let c00 = sample_clamped_cpu(img, x0, y0);
+    let c10 = sample_clamped_cpu(img, x0 + 1, y0);
+    let c01 = sample_clamped_cpu(img, x0, y0 + 1);
+    let c11 = sample_clamped_cpu(img, x0 + 1, y0 + 1);
+    let mut out = [0.0f32; 4];
+    for c in 0..4 {
+        let top = c00[c] * (1.0 - tx) + c10[c] * tx;
+        let bot = c01[c] * (1.0 - tx) + c11[c] * tx;
+        out[c] = top * (1.0 - ty) + bot * ty;
+    }
+    out
+}
+
+#[inline]
+fn ramp5_cpu(t: f32, c0: [f32; 3], c1: [f32; 3], c2: [f32; 3], c3: [f32; 3], c4: [f32; 3]) -> [f32; 3] {
+    let s = t.clamp(0.0, 1.0) * 4.0;
+    let (a, b, f) = if s < 1.0 {
+        (c0, c1, s)
+    } else if s < 2.0 {
+        (c1, c2, s - 1.0)
+    } else if s < 3.0 {
+        (c2, c3, s - 2.0)
+    } else {
+        (c3, c4, s - 3.0)
+    };
+    [a[0] * (1.0 - f) + b[0] * f, a[1] * (1.0 - f) + b[1] * f, a[2] * (1.0 - f) + b[2] * f]
+}
+
+#[inline]
+fn lzx_palette_cpu(t_in: f32, palette: u32) -> [f32; 3] {
+    let t = t_in - t_in.floor();
+    match palette {
+        1 => ramp5_cpu(t, [0.06, 0.0, 0.16], [0.0, 0.35, 1.0], [0.0, 1.0, 0.85], [0.65, 1.0, 0.0], [1.0, 0.05, 0.75]),
+        2 => ramp5_cpu(t, [0.06, 0.04, 0.22], [0.48, 0.12, 0.68], [1.0, 0.24, 0.64], [1.0, 0.68, 0.45], [0.45, 0.96, 1.0]),
+        3 => ramp5_cpu(t, [0.01, 0.04, 0.02], [0.04, 0.48, 0.18], [0.25, 0.95, 0.42], [1.0, 0.72, 0.12], [1.0, 0.96, 0.75]),
+        _ => ramp5_cpu(t, [0.04, 0.0, 0.18], [0.55, 0.0, 0.55], [0.95, 0.15, 0.05], [1.0, 0.78, 0.05], [1.0, 1.0, 0.95]),
     }
 }
 
@@ -824,6 +1018,86 @@ mod tests {
         let _ = gpu.run_fused_yuv420_grade(&y, &u, &v, w, h, &MegakernelGrade::default(), None);
         if gpu.is_hardware_gpu() {
             assert_eq!(gpu.pool_misses(), misses_after_mega, "repeated megakernel frames must allocate 0 GPU buffers");
+        }
+    }
+
+    #[test]
+    fn vbash_lzx_analog_synth_ops_run_on_gpu() {
+        let mut gpu = GpuEngine::probe();
+        let (w, h) = (64, 48);
+
+        // Gradient source A and radial modulator source B
+        let mut src_a = Image::new(w, h);
+        let mut src_b = Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let u = x as f32 / (w - 1) as f32;
+                let v = y as f32 / (h - 1) as f32;
+                src_a.px[i] = u;
+                src_a.px[i + 1] = v;
+                src_a.px[i + 2] = 0.5 * (1.0 - u) + 0.5 * v;
+                src_a.px[i + 3] = 1.0;
+
+                let dx = u - 0.5;
+                let dy = v - 0.5;
+                let l = (1.0 - (dx * dx + dy * dy).sqrt() * 2.0).clamp(0.0, 1.0);
+                src_b.px[i] = l;
+                src_b.px[i + 1] = l;
+                src_b.px[i + 2] = l;
+                src_b.px[i + 3] = 1.0;
+            }
+        }
+
+        let ops = [
+            (
+                "RuttEtra",
+                GpuOp::RuttEtra { elevation_px: 18.0, scanline_spacing: 4.0, line_width: 1.0, tint: [0.35, 0.95, 1.0] },
+                None,
+            ),
+            (
+                "ThermalColorize",
+                GpuOp::ThermalColorize { palette: 0, phase: 0.15, mix: 1.0 },
+                None,
+            ),
+            (
+                "LumaDisplace",
+                GpuOp::LumaDisplace { amount_x_px: 10.0, amount_y_px: -6.0 },
+                Some(&src_b),
+            ),
+            (
+                "VideoPlasma",
+                GpuOp::VideoPlasma { time_sec: 1.25, freq: 5.0, rings: 0.5, palette: 2 },
+                None,
+            ),
+        ];
+
+        for (label, op, mod_b) in ops {
+            let gpu_out = gpu.run(&src_a, mod_b, op);
+            let cpu_out = run_cpu_fallback(&src_a, mod_b, op);
+            assert_eq!((gpu_out.w, gpu_out.h), (w, h), "{label} dimensions");
+
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for (idx, (&g, &c)) in gpu_out.px.iter().zip(cpu_out.px.iter()).enumerate() {
+                assert!(g.is_finite(), "{label} non-finite GPU output at {idx}: {g}");
+                assert!(
+                    (g - c).abs() < 1e-2,
+                    "{label} GPU/CPU mismatch at {idx}: gpu={g} cpu={c}"
+                );
+                if idx % 4 != 3 {
+                    min_v = min_v.min(g);
+                    max_v = max_v.max(g);
+                }
+            }
+            assert!(
+                max_v - min_v > 0.05,
+                "{label} produced trivial constant output (min={min_v}, max={max_v})"
+            );
+        }
+
+        if gpu.is_hardware_gpu() {
+            assert!(gpu.gpu_frames >= 4, "expected all 4 vbash/LZX ops on hardware GPU, got {}", gpu.gpu_frames);
         }
     }
 }
