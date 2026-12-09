@@ -1124,6 +1124,21 @@ fn vj_effects() -> Vec<EffectDef> {
                 fs("mix", "Mix", 1.0, (0.0, 1.0), (0.0, 1.0), "", 2),
             ],
         ),
+        video(
+            "sdf_fractal",
+            "3D SDF Fractal Generator",
+            GENERATE,
+            vec![
+                ch("world_a", "World A", &["Mandelbulb", "Mandelbox", "KIFS", "Menger", "Apollonian", "Liquid Tunnel"], 0),
+                ch("world_b", "World B", &["Mandelbulb", "Mandelbox", "KIFS", "Menger", "Apollonian", "Liquid Tunnel"], 1),
+                fs("morph", "Morph", 0.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("fold_scale", "Fold Scale", 2.2, (1.0, 4.0), (1.0, 4.0), "", 2),
+                fs("camera_speed", "Camera Speed", 1.0, (0.0, 5.0), (0.0, 5.0), "", 2),
+                fs("orbit_shift", "Orbit Trap", 0.0, (0.0, 1.0), (0.0, 1.0), "", 2),
+                fs("feedback_amount", "Feedback", 0.35, (0.0, 0.95), (0.0, 0.95), "", 2),
+                ch("palette", "Palette", &["Cyber Neon", "Gothic Chrome", "Acid Psychedelic", "Molten Solar", "Abyssal Biolume", "Ultraviolet Void"], 0),
+            ],
+        ),
     ]
 }
 
@@ -1270,6 +1285,7 @@ pub(super) fn apply_badges(v: &mut [EffectDef]) {
                 | "live_chroma_key"
                 | "live_luma_key"
                 | "frei0r_halftone"
+                | "sdf_fractal"
         ) || folder == "Lights & Glows";
         let yuv = matches!(id, "proc_amp" | "lumetri" | "video_limiter" | "black_white" | "alpha_adjust" | "luma_key" | "track_matte");
         let accel = match e.category.first().copied() {
@@ -1398,6 +1414,7 @@ mod tests {
             "live_chroma_key",
             "live_luma_key",
             "frei0r_halftone",
+            "sdf_fractal",
         ];
         for d in effect_defs().iter().filter(|d| d.kind == EffectKind::Video && d.category.first() == Some(&"Video Effects")) {
             let f = d.category[1];

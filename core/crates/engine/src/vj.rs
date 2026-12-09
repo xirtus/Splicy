@@ -107,6 +107,30 @@ pub(crate) fn commands() -> Vec<CommandSpec> {
             always,
             set_audio_levels,
         ),
+        spec(
+            "vj.setFractal",
+            "Configure 3D SDF Fractal Generator",
+            &["VJ", "Fractals"],
+            r#"{"enabled":bool?,"worldA":str?,"worldB":str?,"morph":n?,"foldScale":n?,"cameraSpeed":n?,"orbitShift":n?,"feedbackAmount":n?,"feedbackZoom":n?,"feedbackRot":n?,"paletteId":n?}"#,
+            always,
+            set_fractal,
+        ),
+        spec(
+            "vj.fractalPrompt",
+            "Apply Vibe Prompt to 3D SDF Fractal",
+            &["VJ", "Fractals"],
+            r#"{"prompt":str}"#,
+            always,
+            fractal_prompt,
+        ),
+        spec(
+            "vj.morphFractal",
+            "Morph 3D SDF Fractal World",
+            &["VJ", "Fractals"],
+            r#"{"targetWorld":str,"morph":n}"#,
+            always,
+            morph_fractal,
+        ),
     ]
 }
 
@@ -362,6 +386,64 @@ pub struct VjAudioLevels {
     pub beat_pulse: f32,
 }
 
+/// Supported 3D SDF fractal world identifiers and display labels.
+pub const FRACTAL_WORLDS: &[(&str, &str)] = &[
+    ("mandelbulb", "Mandelbulb"),
+    ("mandelbox", "Mandelbox"),
+    ("kifs", "KIFS"),
+    ("menger", "Menger"),
+    ("apollonian", "Apollonian"),
+    ("liquid_tunnel", "Liquid Tunnel"),
+];
+
+pub fn normalize_fractal_world(s: &str) -> Option<&'static str> {
+    match s.trim().to_ascii_lowercase().replace([' ', '-'], "_").as_str() {
+        "mandelbulb" | "bulb" => Some("mandelbulb"),
+        "mandelbox" | "box" => Some("mandelbox"),
+        "kifs" => Some("kifs"),
+        "menger" | "menger_sponge" | "sponge" => Some("menger"),
+        "apollonian" | "apollonian_gasket" => Some("apollonian"),
+        "liquid_tunnel" | "liquidtunnel" | "tunnel" => Some("liquid_tunnel"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VjFractalState {
+    pub enabled: bool,
+    pub world_a: String,
+    pub world_b: String,
+    pub morph: f32,
+    pub fold_scale: f32,
+    pub camera_speed: f32,
+    pub orbit_shift: f32,
+    pub feedback_amount: f32,
+    pub feedback_zoom: f32,
+    pub feedback_rot: f32,
+    pub palette_id: u32,
+    pub prompt: String,
+}
+
+impl Default for VjFractalState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            world_a: "mandelbulb".into(),
+            world_b: "mandelbox".into(),
+            morph: 0.0,
+            fold_scale: 2.2,
+            camera_speed: 1.0,
+            orbit_shift: 0.0,
+            feedback_amount: 0.35,
+            feedback_zoom: 1.02,
+            feedback_rot: 0.015,
+            palette_id: 0,
+            prompt: String::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VjDeck {
@@ -374,6 +456,8 @@ pub struct VjDeck {
     pub audio_levels: VjAudioLevels,
     pub layers: Vec<VjLayer>,
     pub master_fx: Vec<VjEffectSlot>,
+    #[serde(default)]
+    pub fractal: VjFractalState,
     #[serde(skip)]
     pub tap_history_ms: Vec<f64>,
 }
@@ -394,6 +478,7 @@ impl Default for VjDeck {
             audio_levels: VjAudioLevels::default(),
             layers,
             master_fx: Vec::new(),
+            fractal: VjFractalState::default(),
             tap_history_ms: Vec::new(),
         }
     }
@@ -804,4 +889,149 @@ fn set_audio_levels(s: &mut Session, p: &Value) -> Result<Value> {
         s.vj.audio_levels.beat_pulse = (v as f32).clamp(0.0, 1.0);
     }
     Ok(json!({"audioLevels": s.vj.audio_levels}))
+}
+
+fn set_fractal(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "vj.setFractal";
+    let f = &mut s.vj.fractal;
+    if let Some(en) = bool_p(p, "enabled") {
+        f.enabled = en;
+    }
+    if let Some(wa) = str_p(p, "worldA") {
+        f.world_a = normalize_fractal_world(wa)
+            .ok_or_else(|| bad(CMD, format!("unknown fractal world `{wa}`")))?
+            .to_string();
+    }
+    if let Some(wb) = str_p(p, "worldB") {
+        f.world_b = normalize_fractal_world(wb)
+            .ok_or_else(|| bad(CMD, format!("unknown fractal world `{wb}`")))?
+            .to_string();
+    }
+    if let Some(v) = f64_p(p, "morph") {
+        f.morph = (v as f32).clamp(0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "foldScale") {
+        f.fold_scale = (v as f32).clamp(1.0, 4.0);
+    }
+    if let Some(v) = f64_p(p, "cameraSpeed") {
+        f.camera_speed = (v as f32).clamp(0.0, 10.0);
+    }
+    if let Some(v) = f64_p(p, "orbitShift") {
+        f.orbit_shift = (v as f32).clamp(0.0, 1.0);
+    }
+    if let Some(v) = f64_p(p, "feedbackAmount") {
+        f.feedback_amount = (v as f32).clamp(0.0, 0.95);
+    }
+    if let Some(v) = f64_p(p, "feedbackZoom") {
+        f.feedback_zoom = (v as f32).clamp(0.8, 1.25);
+    }
+    if let Some(v) = f64_p(p, "feedbackRot") {
+        f.feedback_rot = (v as f32).clamp(-1.0, 1.0);
+    }
+    if let Some(v) = u64_p(p, "paletteId") {
+        f.palette_id = (v as u32).min(5);
+    }
+    Ok(json!({"fractal": s.vj.fractal}))
+}
+
+fn fractal_prompt(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "vj.fractalPrompt";
+    let prompt = str_p(p, "prompt").ok_or_else(|| bad(CMD, "need `prompt`"))?;
+    let low = prompt.to_ascii_lowercase();
+
+    // Match world keywords in order of earliest appearance in the prompt.
+    let world_patterns: &[(&str, &[&str])] = &[
+        ("mandelbulb", &["mandelbulb", "bulb", "coral", "organic", "bloom"]),
+        ("mandelbox", &["mandelbox", "box", "cyber", "city", "circuit", "architecture"]),
+        ("kifs", &["kifs", "crystal", "prism", "kaleid", "origami", "diamond", "shard"]),
+        ("menger", &["menger", "sponge", "cathedral", "monolith", "labyrinth", "temple"]),
+        ("apollonian", &["apollonian", "gasket", "foam", "bubble", "sphere", "lace"]),
+        ("liquid_tunnel", &["liquid_tunnel", "liquid tunnel", "tunnel", "vortex", "wormhole", "portal", "liquid"]),
+    ];
+
+    let mut hits: Vec<(usize, &'static str)> = Vec::new();
+    for &(world, kws) in world_patterns {
+        if let Some(pos) = kws.iter().filter_map(|kw| low.find(kw)).min() {
+            hits.push((pos, world));
+        }
+    }
+    hits.sort_by_key(|&(pos, _)| pos);
+
+    let world_a = hits.first().map(|&(_, w)| w).unwrap_or("mandelbulb");
+    let world_b = hits.get(1).map(|&(_, w)| w).unwrap_or(match world_a {
+        "mandelbulb" => "liquid_tunnel",
+        "liquid_tunnel" => "menger",
+        "menger" => "kifs",
+        "kifs" => "apollonian",
+        "apollonian" => "mandelbox",
+        _ => "mandelbulb",
+    });
+
+    let has_morph_cue = ["melt", "morph", "into", "blend", "fusion", "dissolv", "warp"]
+        .iter()
+        .any(|kw| low.contains(kw));
+    let morph = if hits.len() >= 2 {
+        if has_morph_cue { 0.5 } else { 0.35 }
+    } else if has_morph_cue {
+        0.35
+    } else {
+        0.0
+    };
+
+    let fold_scale: f32 = if ["chaos", "hyper", "glitch", "shatter", "fractal"].iter().any(|k| low.contains(k)) {
+        3.2
+    } else if ["gothic", "cathedral", "intricate", "sharp", "dense"].iter().any(|k| low.contains(k)) {
+        2.75
+    } else if ["soft", "smooth", "liquid", "dream", "silk"].iter().any(|k| low.contains(k)) {
+        1.75
+    } else {
+        2.2
+    };
+
+    let feedback_amount: f32 = if ["melt", "psychedelic", "acid", "trippy", "echo", "trail", "dmt"].iter().any(|k| low.contains(k)) {
+        0.78
+    } else if ["dream", "liquid", "haze", "vortex", "tunnel"].iter().any(|k| low.contains(k)) {
+        0.62
+    } else if ["crisp", "clean", "minimal"].iter().any(|k| low.contains(k)) {
+        0.18
+    } else {
+        0.45
+    };
+
+    let palette_id: u32 = if ["gothic", "chrome", "silver", "monochrome", "obsidian", "steel", "metal"].iter().any(|k| low.contains(k)) {
+        1
+    } else if ["acid", "psychedelic", "rainbow", "trippy", "rave", "dmt"].iter().any(|k| low.contains(k)) {
+        2
+    } else if ["fire", "solar", "lava", "gold", "amber", "inferno", "molten"].iter().any(|k| low.contains(k)) {
+        3
+    } else if ["ocean", "abyss", "biolume", "aqua", "emerald", "deep"].iter().any(|k| low.contains(k)) {
+        4
+    } else if ["violet", "purple", "void", "cosmic", "nebula", "ultraviolet"].iter().any(|k| low.contains(k)) {
+        5
+    } else {
+        0
+    };
+
+    let f = &mut s.vj.fractal;
+    f.enabled = true;
+    f.world_a = world_a.to_string();
+    f.world_b = world_b.to_string();
+    f.morph = morph;
+    f.fold_scale = fold_scale;
+    f.feedback_amount = feedback_amount;
+    f.palette_id = palette_id;
+    f.prompt = prompt.to_string();
+
+    Ok(json!({"fractal": s.vj.fractal}))
+}
+
+fn morph_fractal(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "vj.morphFractal";
+    let target = str_p(p, "targetWorld").ok_or_else(|| bad(CMD, "need `targetWorld`"))?;
+    let morph = f64_p(p, "morph").ok_or_else(|| bad(CMD, "need `morph` in 0..1"))?;
+    let world = normalize_fractal_world(target).ok_or_else(|| bad(CMD, format!("unknown fractal world `{target}`")))?;
+    s.vj.fractal.enabled = true;
+    s.vj.fractal.world_b = world.to_string();
+    s.vj.fractal.morph = (morph as f32).clamp(0.0, 1.0);
+    Ok(json!({"fractal": s.vj.fractal}))
 }

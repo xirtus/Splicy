@@ -4,7 +4,7 @@
 //! BPM Tap Tempo, Master Blackout/Strobe/Freeze, and Live Augmentation FX Rack.
 
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
-use filmcraft_engine::vj::{VjBlendMode, VjBus};
+use filmcraft_engine::vj::{FRACTAL_WORLDS, VjBlendMode, VjBus};
 use serde_json::{Value, json};
 
 use crate::FilmcraftApp;
@@ -207,6 +207,47 @@ pub fn show(app: &mut FilmcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 });
             }
         }
+
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+
+        // ---- 3D SDF Psychedelic Fractal Generator
+        let frac = &deck.fractal;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("3D SDF Fractals:").font(Tokens::semibold(11.5)).color(t.accent));
+            let en_lbl = if frac.enabled { "ENABLED [ON]" } else { "Enable" };
+            if ui.selectable_label(frac.enabled, en_lbl).clicked() {
+                actions.push(("vj.setFractal".into(), json!({"enabled": !frac.enabled})));
+            }
+            ui.separator();
+            for &(id, label) in FRACTAL_WORLDS {
+                let is_active = frac.world_a == id;
+                if ui.selectable_label(is_active, label).clicked() {
+                    actions.push(("vj.setFractal".into(), json!({"enabled": true, "worldA": id})));
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let mut morph = frac.morph;
+            if ui.add(egui::Slider::new(&mut morph, 0.0..=1.0).text("Morph")).changed() {
+                actions.push(("vj.setFractal".into(), json!({"morph": morph})));
+            }
+            let mut fold = frac.fold_scale;
+            if ui.add(egui::Slider::new(&mut fold, 1.0..=4.0).text("Fold Scale")).changed() {
+                actions.push(("vj.setFractal".into(), json!({"foldScale": fold})));
+            }
+            let mut fb = frac.feedback_amount;
+            if ui.add(egui::Slider::new(&mut fb, 0.0..=0.95).text("Feedback")).changed() {
+                actions.push(("vj.setFractal".into(), json!({"feedbackAmount": fb})));
+            }
+            let mut orbit = frac.orbit_shift;
+            if ui.add(egui::Slider::new(&mut orbit, 0.0..=1.0).text("Orbit Trap")).changed() {
+                actions.push(("vj.setFractal".into(), json!({"orbitShift": orbit})));
+            }
+        });
     });
 
     for (cmd, p) in actions {

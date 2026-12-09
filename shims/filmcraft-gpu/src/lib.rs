@@ -12,6 +12,7 @@
 
 #[cfg(not(target_os = "hermit"))]
 pub mod pool;
+pub mod sdf;
 pub mod sexos_gpu;
 #[cfg(not(target_os = "hermit"))]
 pub mod wgpu_backend;
@@ -206,6 +207,10 @@ pub(crate) fn infer_lut_cube_size(len: usize, hint: u32) -> Option<(u32, usize)>
 pub struct GpuEngine {
     #[cfg(not(target_os = "hermit"))]
     wgpu: Option<wgpu_backend::WgpuEngine>,
+    #[cfg(not(target_os = "hermit"))]
+    sdf_renderer: Option<sdf::WgpuSdfRenderer>,
+    #[cfg(not(target_os = "hermit"))]
+    sdf_init_attempted: bool,
     info: GpuInfo,
     pub gpu_frames: u64,
     pub cpu_fallback_frames: u64,
@@ -218,9 +223,23 @@ impl GpuEngine {
         {
             if let Some(engine) = wgpu_backend::WgpuEngine::try_new() {
                 let info = engine.info.clone();
-                return Self { wgpu: Some(engine), info, gpu_frames: 0, cpu_fallback_frames: 0 };
+                return Self {
+                    wgpu: Some(engine),
+                    sdf_renderer: None,
+                    sdf_init_attempted: false,
+                    info,
+                    gpu_frames: 0,
+                    cpu_fallback_frames: 0,
+                };
             }
-            Self { wgpu: None, info: GpuInfo::cpu_fallback(), gpu_frames: 0, cpu_fallback_frames: 0 }
+            Self {
+                wgpu: None,
+                sdf_renderer: None,
+                sdf_init_attempted: true,
+                info: GpuInfo::cpu_fallback(),
+                gpu_frames: 0,
+                cpu_fallback_frames: 0,
+            }
         }
         #[cfg(target_os = "hermit")]
         {
@@ -309,6 +328,33 @@ impl GpuEngine {
         }
         self.cpu_fallback_frames += 1;
         run_fused_yuv420_grade_cpu(y, u, v, w, h, grade, lut, base)
+    }
+
+    /// Render a real-time 3D SDF fractal & psychedelic feedback frame on the hardware GPU
+    /// (`shaders/sdf_fractals.wgsl`) when available, falling back seamlessly to the exact
+    /// deterministic CPU implementation (`sdf::render_sdf_cpu`) otherwise.
+    pub fn render_sdf_fractal(
+        &mut self,
+        w: usize,
+        h: usize,
+        scene: &sdf::SdfScene,
+        prev_frame: Option<&Image>,
+    ) -> Image {
+        #[cfg(not(target_os = "hermit"))]
+        {
+            if self.wgpu.is_some() && !self.sdf_init_attempted {
+                self.sdf_init_attempted = true;
+                self.sdf_renderer = sdf::WgpuSdfRenderer::try_new();
+            }
+            if let Some(renderer) = self.sdf_renderer.as_mut()
+                && let Some(out) = renderer.render(w, h, scene, prev_frame)
+            {
+                self.gpu_frames += 1;
+                return out;
+            }
+        }
+        self.cpu_fallback_frames += 1;
+        sdf::render_sdf_cpu(w, h, scene, prev_frame)
     }
 }
 

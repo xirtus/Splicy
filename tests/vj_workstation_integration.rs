@@ -84,6 +84,26 @@ fn vj_workstation_live_mixing_triggers_keying_fx_isf_warp_and_tempo() {
     s.execute("vj.setMaster", json!({"blackout": true})).unwrap();
     let insp_blk = s.execute("vj.inspect", json!({})).unwrap();
     assert!(insp_blk["effectiveOpacities"].as_array().unwrap().iter().all(|v| v.as_f64().unwrap() == 0.0));
+
+    // 9. 3D SDF Psychedelic Fractal Conductor (prompt -> morph -> linear timeline -> Metal GPU render)
+    let fp = s
+        .execute("vj.fractalPrompt", json!({"prompt": "gothic chrome tunnel melting into a menger sponge"}))
+        .unwrap();
+    assert_eq!(fp["fractal"]["enabled"], true);
+    let mf = s.execute("vj.morphFractal", json!({"targetWorld": "mandelbox", "morph": 0.6})).unwrap();
+    assert_eq!(mf["fractal"]["worldB"], "mandelbox");
+
+    // Linear timeline sdf_fractal effect
+    let first_v = s.active_sequence().unwrap().video_tracks[0].items[0].id;
+    s.execute("effects.apply", json!({"clips": [first_v.0], "effect": "sdf_fractal"})).unwrap();
+
+    // Render 2 frames with Pass 2 ping-pong feedback on Metal GPU
+    let mut gpu = filmcraft_gpu::GpuEngine::probe();
+    let scene = filmcraft_gpu::sdf::generate_sdf_from_prompt("gothic chrome tunnel melting into a menger sponge");
+    let f0 = gpu.render_sdf_fractal(64, 64, &scene, None);
+    let f1 = gpu.render_sdf_fractal(64, 64, &scene, Some(&f0));
+    assert_eq!((f1.w, f1.h), (64, 64));
+    assert!(f1.px.iter().all(|v| v.is_finite()));
 }
 
 #[test]
