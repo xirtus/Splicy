@@ -60,8 +60,9 @@ jobs:
       - name: Checkout SexOS workspace
         shell: bash
         run: |
-          git clone --depth 1 --filter=blob:none --no-checkout https://github.com/Xaebia/sexos.git sexos
+          git -c core.protectNTFS=false clone --depth 1 --filter=blob:none --no-checkout https://github.com/Xaebia/sexos.git sexos
           cd sexos
+          git config core.protectNTFS false
           git sparse-checkout init --cone
           git sparse-checkout set \
             assets/fonts \
